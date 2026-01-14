@@ -6,31 +6,55 @@ import webview
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 from api.wiki_manager import WikiManager
 from api.window_manager import WindowManager
 from api.tiddler_store import TiddlerStore
+from api.credential_manager import CredentialManager
+from api.s3_sync_manager import (
+    S3SyncManager,
+    NetworkError,
+    AuthenticationError,
+    ConfigurationError
+)
+from api.sync_coordinator import SyncCoordinator
 
 
 class WikiWindowAPI:
     """API for individual wiki windows - each window gets its own instance."""
 
-    def __init__(self, wiki_id: str, wiki_path: str, wiki_manager: WikiManager):
+    def __init__(
+        self,
+        wiki_id: str,
+        wiki_path: str,
+        wiki_manager: WikiManager,
+        s3_manager: Optional[S3SyncManager] = None,
+        credential_manager: Optional[CredentialManager] = None
+    ):
         """Initialize API for a specific wiki window.
 
         Args:
             wiki_id: UUID of the wiki
             wiki_path: Path to the wiki file
             wiki_manager: WikiManager instance for operations
+            s3_manager: Optional S3SyncManager for cloud sync
+            credential_manager: Optional CredentialManager for S3 config
         """
         self.wiki_id = wiki_id
         self.wiki_path = wiki_path
         self.wiki_manager = wiki_manager
+        self._s3_manager = s3_manager
+        self._credential_manager = credential_manager
 
         # Initialize TiddlerStore for this wiki (private to avoid PyWebView serialization issues)
         wiki_dir = Path(wiki_path).parent
         self._tiddler_store = TiddlerStore(wiki_id, wiki_dir)
         print(f"[WikiWindowAPI] Initialized TiddlerStore for wiki {wiki_id}")
+
+        # Initialize SyncCoordinator if S3 is enabled for this wiki
+        self._sync_coordinator: Optional[SyncCoordinator] = None
+        self._init_s3_sync()
 
     def save(self, payload: dict) -> str:
         """Save wiki content for this specific wiki (full HTML save).
@@ -176,6 +200,127 @@ class WikiWindowAPI:
             traceback.print_exc()
             raise
 
+    # S3 Sync Methods
+
+    def _init_s3_sync(self):
+        """Initialize S3 sync if enabled for this wiki."""
+        if not self._s3_manager or not self._credential_manager:
+            print(f"[WikiWindowAPI] S3 sync not configured")
+            return
+
+        # Check if S3 is enabled for this wiki
+        wiki_config = self._credential_manager.get_wiki_s3_config(self.wiki_id)
+        if not wiki_config.get('s3_enabled'):
+            print(f"[WikiWindowAPI] S3 sync not enabled for wiki {self.wiki_id}")
+            return
+
+        print(f"[WikiWindowAPI] Initializing S3 sync for wiki {self.wiki_id}")
+
+        # Create SyncCoordinator
+        self._sync_coordinator = SyncCoordinator(
+            wiki_id=self.wiki_id,
+            tiddler_store=self._tiddler_store,
+            s3_manager=self._s3_manager,
+            poll_interval=wiki_config.get('poll_interval_seconds', 30)
+        )
+
+        # Register for tiddler changes
+        self._tiddler_store.register_sync_callback(
+            self._on_tiddler_change, events=['put', 'delete']
+        )
+
+        # Start background sync
+        self._sync_coordinator.start()
+
+    def _on_tiddler_change(self, event: str, title: str, data: Optional[str] = None):
+        """Handle tiddler change events for S3 sync.
+
+        Args:
+            event: 'put' or 'delete'
+            title: Tiddler title
+            data: Tiddler JSON data (for 'put')
+        """
+        if self._sync_coordinator:
+            self._sync_coordinator.queue_push(title, event, data)
+
+    def get_s3_sync_status(self) -> dict:
+        """Get current S3 sync status.
+
+        Returns:
+            dict with sync status information
+        """
+        if not self._sync_coordinator:
+            return {
+                "enabled": False,
+                "wiki_id": self.wiki_id
+            }
+        return self._sync_coordinator.get_sync_status()
+
+    def get_conflicts(self) -> list:
+        """Get list of unresolved sync conflicts.
+
+        Returns:
+            list of conflict dicts
+        """
+        return self._tiddler_store.get_conflicts()
+
+    def resolve_conflict(self, title: str, resolution: str) -> dict:
+        """Resolve a sync conflict.
+
+        Args:
+            title: Tiddler title
+            resolution: 'keep_local', 'keep_remote', or 'merge'
+
+        Returns:
+            dict with resolution result
+        """
+        result = self._tiddler_store.resolve_conflict(title, resolution)
+
+        # If keeping remote, update SQLite with remote version
+        if resolution == 'keep_remote' and result.get('success'):
+            import json
+            chosen = result['chosen_version']
+            self._tiddler_store.put_tiddler(
+                title, json.dumps(chosen), source='s3'
+            )
+            # Push to S3 to confirm (remote already has it, but updates ETag)
+            if self._sync_coordinator:
+                self._sync_coordinator.queue_push(
+                    title, 'put', json.dumps(chosen)
+                )
+
+        # If keeping local, push local version to S3
+        elif resolution == 'keep_local' and result.get('success'):
+            import json
+            chosen = result['chosen_version']
+            if self._sync_coordinator:
+                self._sync_coordinator.queue_push(
+                    title, 'put', json.dumps(chosen)
+                )
+
+        return result
+
+    def force_sync(self) -> dict:
+        """Force an immediate sync with S3.
+
+        Returns:
+            dict with sync status
+        """
+        if not self._sync_coordinator:
+            return {"error": "S3 sync not enabled"}
+
+        try:
+            self._sync_coordinator.force_sync()
+            return self._sync_coordinator.get_sync_status()
+        except Exception as e:
+            return {"error": str(e)}
+
+    def stop_sync(self):
+        """Stop the sync coordinator (called when window closes)."""
+        if self._sync_coordinator:
+            self._sync_coordinator.stop()
+            print(f"[WikiWindowAPI] Stopped S3 sync for wiki {self.wiki_id}")
+
 
 class MultiWikiApp:
     """Main application class for multi-wiki TiddlyWiki manager."""
@@ -195,6 +340,13 @@ class MultiWikiApp:
 
         # Track current wiki for save operations (used on mobile)
         self._current_wiki_id = None
+
+        # S3 sync components
+        self._credential_manager = CredentialManager(
+            Path(self._base_path_str) / "app" / "data" / "s3_config.db"
+        )
+        self._s3_manager: Optional[S3SyncManager] = None
+        self._s3_unlocked = False  # True when master password has been entered
 
     # API methods exposed to JavaScript
     def test_api(self) -> str:
@@ -334,7 +486,14 @@ class MultiWikiApp:
                 print(f"[API] Absolute wiki path: {abs_wiki_path}")
 
                 # Create a dedicated API instance for this wiki window
-                wiki_api = WikiWindowAPI(wiki_id, str(abs_wiki_path), self.wiki_manager)
+                # Pass S3 components if configured and unlocked
+                wiki_api = WikiWindowAPI(
+                    wiki_id,
+                    str(abs_wiki_path),
+                    self.wiki_manager,
+                    s3_manager=self._s3_manager if self._s3_unlocked else None,
+                    credential_manager=self._credential_manager
+                )
 
                 self.window_manager.create_wiki_window(
                     wiki_id, str(abs_wiki_path), wiki["name"], js_api=wiki_api
@@ -402,6 +561,209 @@ class MultiWikiApp:
             str: Platform name (e.g., 'darwin', 'linux', 'win32', 'android')
         """
         return sys.platform
+
+    # =========================================================================
+    # S3 Configuration API Methods
+    # =========================================================================
+
+    def get_s3_config(self) -> dict:
+        """Get current S3 configuration (without secrets).
+
+        Returns:
+            dict with S3 configuration status
+        """
+        config = self._credential_manager.get_config_without_secrets()
+        config['unlocked'] = self._s3_unlocked
+        return config
+
+    def save_s3_config(
+        self,
+        bucket: str,
+        region: str,
+        access_key: str,
+        secret_key: str,
+        master_password: str
+    ) -> dict:
+        """Save S3 configuration with encrypted credentials.
+
+        Args:
+            bucket: S3 bucket name
+            region: AWS region
+            access_key: AWS Access Key ID
+            secret_key: AWS Secret Access Key
+            master_password: Password to encrypt credentials
+
+        Returns:
+            dict with success status
+        """
+        try:
+            print(f"[API] Saving S3 config for bucket: {bucket}")
+            result = self._credential_manager.store_credentials(
+                access_key, secret_key, bucket, region, master_password
+            )
+
+            # Automatically unlock after saving
+            self._unlock_s3_internal(master_password)
+
+            return result
+        except Exception as e:
+            print(f"[API] Error saving S3 config: {e}")
+            return {"success": False, "error": str(e)}
+
+    def unlock_s3(self, master_password: str) -> dict:
+        """Unlock S3 sync by validating master password.
+
+        This should be called at app startup if S3 is configured.
+
+        Args:
+            master_password: The master password
+
+        Returns:
+            dict with success status
+        """
+        try:
+            return self._unlock_s3_internal(master_password)
+        except Exception as e:
+            print(f"[API] Error unlocking S3: {e}")
+            return {"success": False, "error": str(e)}
+
+    def _unlock_s3_internal(self, master_password: str) -> dict:
+        """Internal method to unlock S3 sync.
+
+        Args:
+            master_password: The master password
+
+        Returns:
+            dict with success status
+        """
+        if not self._credential_manager.credentials_exist():
+            return {"success": False, "error": "S3 not configured"}
+
+        if not self._credential_manager.validate_password(master_password):
+            return {"success": False, "error": "Invalid password"}
+
+        # Get credentials and create S3 manager
+        creds = self._credential_manager.get_credentials(master_password)
+
+        self._s3_manager = S3SyncManager(
+            access_key=creds['access_key'],
+            secret_key=creds['secret_key'],
+            bucket=creds['bucket'],
+            region=creds['region']
+        )
+
+        self._s3_unlocked = True
+        print(f"[API] S3 sync unlocked successfully")
+        return {"success": True}
+
+    def test_s3_connection(self, master_password: str = None) -> dict:
+        """Test S3 connectivity.
+
+        If S3 is already unlocked, uses the existing manager.
+        Otherwise, requires master_password to decrypt credentials.
+
+        Args:
+            master_password: Optional password (required if not unlocked)
+
+        Returns:
+            dict with success status and error message
+        """
+        try:
+            if self._s3_unlocked and self._s3_manager:
+                result = self._s3_manager.test_connection()
+                return {"success": True, "message": "Connection successful"}
+
+            if not master_password:
+                return {"success": False, "error": "S3 not unlocked"}
+
+            # Try to unlock and test
+            unlock_result = self._unlock_s3_internal(master_password)
+            if not unlock_result.get('success'):
+                return unlock_result
+
+            result = self._s3_manager.test_connection()
+            return {"success": True, "message": "Connection successful"}
+
+        except NetworkError as e:
+            return {"success": False, "error": "network", "message": str(e)}
+        except AuthenticationError as e:
+            return {"success": False, "error": "auth", "message": str(e)}
+        except ConfigurationError as e:
+            return {"success": False, "error": "config", "message": str(e)}
+        except Exception as e:
+            return {"success": False, "error": "unknown", "message": str(e)}
+
+    def delete_s3_config(self) -> dict:
+        """Delete S3 configuration.
+
+        Returns:
+            dict with success status
+        """
+        try:
+            result = self._credential_manager.delete_credentials()
+            self._s3_manager = None
+            self._s3_unlocked = False
+            print(f"[API] S3 config deleted")
+            return result
+        except Exception as e:
+            print(f"[API] Error deleting S3 config: {e}")
+            return {"success": False, "error": str(e)}
+
+    def s3_credentials_exist(self) -> bool:
+        """Check if S3 credentials are configured.
+
+        Returns:
+            bool: True if credentials exist
+        """
+        return self._credential_manager.credentials_exist()
+
+    def get_wiki_s3_config(self, wiki_id: str) -> dict:
+        """Get S3 configuration for a specific wiki.
+
+        Args:
+            wiki_id: Wiki identifier
+
+        Returns:
+            dict with wiki S3 settings
+        """
+        return self._credential_manager.get_wiki_s3_config(wiki_id)
+
+    def set_wiki_s3_enabled(self, wiki_id: str, enabled: bool) -> dict:
+        """Enable or disable S3 sync for a specific wiki.
+
+        Args:
+            wiki_id: Wiki identifier
+            enabled: Whether to enable S3 sync
+
+        Returns:
+            dict with success status
+        """
+        try:
+            result = self._credential_manager.set_wiki_s3_enabled(wiki_id, enabled)
+            print(f"[API] Set S3 enabled={enabled} for wiki {wiki_id}")
+            return result
+        except Exception as e:
+            print(f"[API] Error setting wiki S3 config: {e}")
+            return {"success": False, "error": str(e)}
+
+    def get_all_wikis_s3_config(self) -> list:
+        """Get S3 configuration for all wikis.
+
+        Returns:
+            list of wiki configs with S3 status
+        """
+        wikis = self.wiki_manager.list_wikis()
+        result = []
+
+        for wiki in wikis:
+            s3_config = self._credential_manager.get_wiki_s3_config(wiki['id'])
+            result.append({
+                **wiki,
+                's3_enabled': s3_config.get('s3_enabled', False),
+                'last_sync': s3_config.get('last_registry_sync')
+            })
+
+        return result
 
 
 def main():

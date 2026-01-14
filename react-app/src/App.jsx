@@ -3,21 +3,27 @@ import Header from './components/Header';
 import WikiList from './components/WikiList';
 import CreateWikiForm from './components/CreateWikiForm';
 import Footer from './components/Footer';
+import S3Settings from './components/S3Settings';
+import MasterPasswordModal from './components/MasterPasswordModal';
 import './styles/App.css';
 
 function App() {
   const [wikis, setWikis] = useState([]);
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [showS3Settings, setShowS3Settings] = useState(false);
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [s3Unlocked, setS3Unlocked] = useState(false);
   const [loading, setLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [error, setError] = useState(null);
 
   useEffect(() => {
     // Use pywebview event listener to wait for API to be ready
-    const handlePywebviewReady = () => {
+    const handlePywebviewReady = async () => {
       console.log('[React] PyWebView ready event fired');
       console.log('[React] API object:', window.pywebview.api);
       loadWikis();
+      await checkS3Config();
     };
 
     // Listen for the pywebviewready event
@@ -28,6 +34,36 @@ function App() {
       window.removeEventListener('pywebviewready', handlePywebviewReady);
     };
   }, []);
+
+  const checkS3Config = async () => {
+    try {
+      const hasCredentials = await window.pywebview.api.s3_credentials_exist();
+      if (hasCredentials) {
+        // Check if already unlocked
+        const config = await window.pywebview.api.get_s3_config();
+        if (config.unlocked) {
+          setS3Unlocked(true);
+        } else {
+          // Show password modal
+          setShowPasswordModal(true);
+        }
+      }
+    } catch (err) {
+      console.error('[React] Failed to check S3 config:', err);
+    }
+  };
+
+  const handleS3Unlocked = () => {
+    setShowPasswordModal(false);
+    setS3Unlocked(true);
+    console.log('[React] S3 sync unlocked');
+  };
+
+  const handleSkipS3 = () => {
+    setShowPasswordModal(false);
+    setS3Unlocked(false);
+    console.log('[React] S3 sync skipped for this session');
+  };
 
   const loadWikis = async () => {
     console.log('[React] loadWikis called');
@@ -109,12 +145,14 @@ function App() {
 
   return (
     <div className="app">
-      <Header 
+      <Header
         onCreateNew={() => setShowCreateForm(true)}
+        onOpenSettings={() => setShowS3Settings(true)}
         searchTerm={searchTerm}
         onSearchChange={setSearchTerm}
+        s3Unlocked={s3Unlocked}
       />
-      
+
       {error && (
         <div className="error-banner">
           <span>{error}</span>
@@ -126,6 +164,21 @@ function App() {
         <CreateWikiForm
           onSubmit={handleCreateWiki}
           onCancel={() => setShowCreateForm(false)}
+        />
+      )}
+
+      {showS3Settings && (
+        <S3Settings
+          onClose={() => setShowS3Settings(false)}
+          wikis={wikis}
+          onRefreshWikis={loadWikis}
+        />
+      )}
+
+      {showPasswordModal && (
+        <MasterPasswordModal
+          onUnlock={handleS3Unlocked}
+          onSkip={handleSkipS3}
         />
       )}
 

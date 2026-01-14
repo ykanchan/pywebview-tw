@@ -1,7 +1,7 @@
 import React from 'react';
 import '../styles/Header.css';
 
-const Header = ({ onCreateNew, searchTerm, onSearchChange }) => {
+const Header = ({ onCreateNew, onOpenSettings, searchTerm, onSearchChange, s3Unlocked }) => {
   return (
     <header className="header">
       <div className="header-content">
@@ -9,7 +9,7 @@ const Header = ({ onCreateNew, searchTerm, onSearchChange }) => {
           <h1 className="app-title">TiddlyWiki Manager</h1>
           <p className="app-subtitle">Manage your personal wikis</p>
         </div>
-        
+
         <div className="header-right">
           <div className="search-box">
             <input
@@ -23,7 +23,18 @@ const Header = ({ onCreateNew, searchTerm, onSearchChange }) => {
               <path d="M9 17A8 8 0 1 0 9 1a8 8 0 0 0 0 16zM19 19l-4.35-4.35" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
             </svg>
           </div>
-          
+
+          <button
+            className={`btn btn-icon settings-btn ${s3Unlocked ? 'synced' : ''}`}
+            onClick={onOpenSettings}
+            title={s3Unlocked ? 'Cloud Sync Active - Settings' : 'Cloud Sync Settings'}
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+              <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+            </svg>
+            {s3Unlocked && <span className="sync-indicator"></span>}
+          </button>
+
           <button className="btn btn-primary" onClick={onCreateNew}>
             <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
               <path d="M10 4v12M4 10h12" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>

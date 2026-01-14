@@ -1,10 +1,12 @@
 """Tiddler storage module for managing TiddlyWiki tiddlers in SQLite."""
 
+import hashlib
 import sqlite3
 import threading
 import json
 from pathlib import Path
 from datetime import datetime
+from typing import Callable, Optional
 
 
 class TiddlerStore:
@@ -27,6 +29,10 @@ class TiddlerStore:
         self.db_conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         # Use RLock (reentrant lock) to allow the same thread to acquire it multiple times
         self.db_lock = threading.RLock()
+
+        # Sync callbacks for S3 integration
+        self._sync_callbacks: list[tuple[Callable, list[str]]] = []
+
         self._init_database()
 
         print(f"[TiddlerStore] Using persistent DB at: {self.db_path}")
@@ -83,6 +89,69 @@ class TiddlerStore:
                 CREATE TABLE IF NOT EXISTS wiki_metadata (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                )
+                """
+            )
+
+            # S3 sync tables
+
+            # Track S3 object ETags for efficient change detection
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS s3_etag_cache (
+                    title_hash TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    local_etag TEXT,
+                    remote_etag TEXT,
+                    last_sync_time TEXT,
+                    sync_status TEXT DEFAULT 'synced'
+                )
+                """
+            )
+
+            cursor.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_s3_etag_sync_status
+                ON s3_etag_cache(sync_status)
+                """
+            )
+
+            # Queue for offline changes to sync when back online
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS offline_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    tiddler_data JSON,
+                    queued_at TEXT NOT NULL,
+                    retry_count INTEGER DEFAULT 0,
+                    last_error TEXT,
+                    UNIQUE(title, operation)
+                )
+                """
+            )
+
+            cursor.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_offline_queue_queued_at
+                ON offline_queue(queued_at)
+                """
+            )
+
+            # Store conflicting versions for resolution
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS conflicts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL UNIQUE,
+                    local_version JSON NOT NULL,
+                    remote_version JSON NOT NULL,
+                    local_modified TEXT,
+                    remote_modified TEXT,
+                    detected_at TEXT NOT NULL,
+                    resolved INTEGER DEFAULT 0,
+                    resolution TEXT
                 )
                 """
             )
@@ -151,12 +220,14 @@ class TiddlerStore:
                 return row[0]
             return None
 
-    def put_tiddler(self, title: str, tiddler_json: str) -> dict:
+    def put_tiddler(self, title: str, tiddler_json: str, source: str = 'tiddlywiki') -> dict:
         """Create or update a tiddler in the database.
 
         Args:
             title: Tiddler title
             tiddler_json: Tiddler data as JSON string (from TiddlyWiki's getTiddlerAsJson)
+            source: Where this change originated ('tiddlywiki', 's3', 'initial')
+                   Used to prevent sync loops - only 'tiddlywiki' changes trigger S3 sync
 
         Returns:
             dict: Success status
@@ -175,14 +246,22 @@ class TiddlerStore:
             )
             self.db_conn.commit()
 
-            print(f"[TiddlerStore] Saved tiddler: {title}")
-            return {"success": True}
+            print(f"[TiddlerStore] Saved tiddler: {title} (source: {source})")
 
-    def delete_tiddler(self, title: str) -> bool:
+        # Trigger sync callbacks only for tiddlywiki-originated changes
+        # This prevents sync loops (S3->SQLite->S3)
+        if source == 'tiddlywiki':
+            self._trigger_sync_callbacks('put', title, tiddler_json)
+
+        return {"success": True}
+
+    def delete_tiddler(self, title: str, source: str = 'tiddlywiki') -> bool:
         """Delete a tiddler from the database.
 
         Args:
             title: Tiddler title
+            source: Where this change originated ('tiddlywiki', 's3', 'initial')
+                   Used to prevent sync loops - only 'tiddlywiki' changes trigger S3 sync
 
         Returns:
             bool: True if tiddler was deleted, False if it didn't exist
@@ -194,8 +273,13 @@ class TiddlerStore:
 
             deleted = cursor.rowcount > 0
             if deleted:
-                print(f"[TiddlerStore] Deleted tiddler: {title}")
-            return deleted
+                print(f"[TiddlerStore] Deleted tiddler: {title} (source: {source})")
+
+        # Trigger sync callbacks only for tiddlywiki-originated changes
+        if deleted and source == 'tiddlywiki':
+            self._trigger_sync_callbacks('delete', title)
+
+        return deleted
 
     def get_updated_tiddlers(
         self, since_timestamp: str = None, current_tiddlers: list = None
@@ -352,6 +436,430 @@ class TiddlerStore:
                 f"[TiddlerStore] Retrieved {len(tiddlers)} tiddlers for HTML injection"
             )
             return tiddlers
+
+    # =========================================================================
+    # Sync Callback Methods
+    # =========================================================================
+
+    def register_sync_callback(
+        self, callback: Callable, events: Optional[list[str]] = None
+    ):
+        """Register a callback for sync events.
+
+        Args:
+            callback: Function to call on sync events. Signature: (event, title, data=None)
+            events: List of events to listen for: ['put', 'delete', 'all']
+                   Default is ['all'] which triggers on all events.
+        """
+        if events is None:
+            events = ['all']
+        self._sync_callbacks.append((callback, events))
+        print(f"[TiddlerStore] Registered sync callback for events: {events}")
+
+    def unregister_sync_callback(self, callback: Callable):
+        """Unregister a sync callback.
+
+        Args:
+            callback: The callback function to remove
+        """
+        self._sync_callbacks = [
+            (cb, events) for cb, events in self._sync_callbacks if cb != callback
+        ]
+
+    def _trigger_sync_callbacks(
+        self, event: str, title: str, data: Optional[str] = None
+    ):
+        """Trigger registered sync callbacks.
+
+        Args:
+            event: The event type ('put' or 'delete')
+            title: The tiddler title
+            data: The tiddler data (for 'put' events)
+        """
+        for callback, events in self._sync_callbacks:
+            if 'all' in events or event in events:
+                try:
+                    callback(event, title, data)
+                except Exception as e:
+                    print(f"[TiddlerStore] Sync callback error: {e}")
+
+    # =========================================================================
+    # S3 ETag Cache Methods
+    # =========================================================================
+
+    @staticmethod
+    def title_to_hash(title: str) -> str:
+        """Convert tiddler title to SHA256 hash.
+
+        Args:
+            title: Tiddler title
+
+        Returns:
+            SHA256 hash of the title
+        """
+        return hashlib.sha256(title.encode('utf-8')).hexdigest()
+
+    def get_etag_cache(self, title: str) -> Optional[dict]:
+        """Get cached ETag info for a tiddler.
+
+        Args:
+            title: Tiddler title
+
+        Returns:
+            dict with cache info, or None if not cached
+        """
+        title_hash = self.title_to_hash(title)
+
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                SELECT title_hash, title, local_etag, remote_etag,
+                       last_sync_time, sync_status
+                FROM s3_etag_cache WHERE title_hash = ?
+                """,
+                (title_hash,)
+            )
+            row = cursor.fetchone()
+
+            if row:
+                return {
+                    "title_hash": row[0],
+                    "title": row[1],
+                    "local_etag": row[2],
+                    "remote_etag": row[3],
+                    "last_sync_time": row[4],
+                    "sync_status": row[5]
+                }
+            return None
+
+    def update_etag_cache(
+        self,
+        title: str,
+        local_etag: Optional[str] = None,
+        remote_etag: Optional[str] = None,
+        sync_status: str = 'synced'
+    ):
+        """Update ETag cache for a tiddler.
+
+        Args:
+            title: Tiddler title
+            local_etag: ETag after local upload to S3
+            remote_etag: ETag from S3 listing
+            sync_status: 'synced', 'pending_push', 'pending_pull', 'conflict'
+        """
+        title_hash = self.title_to_hash(title)
+        now = datetime.utcnow().isoformat() + 'Z'
+
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO s3_etag_cache (title_hash, title, local_etag, remote_etag,
+                                          last_sync_time, sync_status)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(title_hash) DO UPDATE SET
+                    local_etag = COALESCE(?, local_etag),
+                    remote_etag = COALESCE(?, remote_etag),
+                    last_sync_time = ?,
+                    sync_status = ?
+                """,
+                (title_hash, title, local_etag, remote_etag, now, sync_status,
+                 local_etag, remote_etag, now, sync_status)
+            )
+            self.db_conn.commit()
+
+    def get_all_etag_cache(self) -> dict:
+        """Get all cached ETags as a dict mapping title_hash to info.
+
+        Returns:
+            dict: {title_hash: {title, local_etag, remote_etag, ...}, ...}
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                SELECT title_hash, title, local_etag, remote_etag,
+                       last_sync_time, sync_status
+                FROM s3_etag_cache
+                """
+            )
+            rows = cursor.fetchall()
+
+            return {
+                row[0]: {
+                    "title_hash": row[0],
+                    "title": row[1],
+                    "local_etag": row[2],
+                    "remote_etag": row[3],
+                    "last_sync_time": row[4],
+                    "sync_status": row[5]
+                }
+                for row in rows
+            }
+
+    def delete_etag_cache(self, title: str):
+        """Delete ETag cache entry for a tiddler.
+
+        Args:
+            title: Tiddler title
+        """
+        title_hash = self.title_to_hash(title)
+
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                "DELETE FROM s3_etag_cache WHERE title_hash = ?",
+                (title_hash,)
+            )
+            self.db_conn.commit()
+
+    # =========================================================================
+    # Offline Queue Methods
+    # =========================================================================
+
+    def add_to_offline_queue(
+        self, title: str, operation: str, tiddler_data: Optional[str] = None
+    ):
+        """Add a tiddler operation to the offline queue.
+
+        Args:
+            title: Tiddler title
+            operation: 'put' or 'delete'
+            tiddler_data: Tiddler JSON data (for 'put' operations)
+        """
+        now = datetime.utcnow().isoformat() + 'Z'
+
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            # Use REPLACE to update existing entry for same title/operation
+            cursor.execute(
+                """
+                INSERT INTO offline_queue (title, operation, tiddler_data, queued_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(title, operation) DO UPDATE SET
+                    tiddler_data = ?,
+                    queued_at = ?,
+                    retry_count = 0,
+                    last_error = NULL
+                """,
+                (title, operation, tiddler_data, now, tiddler_data, now)
+            )
+            self.db_conn.commit()
+            print(f"[TiddlerStore] Queued offline operation: {operation} {title}")
+
+    def get_offline_queue(self) -> list[dict]:
+        """Get all pending offline operations in order.
+
+        Returns:
+            list of dicts with operation details
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, title, operation, tiddler_data, queued_at,
+                       retry_count, last_error
+                FROM offline_queue
+                ORDER BY queued_at ASC
+                """
+            )
+            rows = cursor.fetchall()
+
+            return [
+                {
+                    "id": row[0],
+                    "title": row[1],
+                    "operation": row[2],
+                    "tiddler_data": row[3],
+                    "queued_at": row[4],
+                    "retry_count": row[5],
+                    "last_error": row[6]
+                }
+                for row in rows
+            ]
+
+    def remove_from_offline_queue(self, queue_id: int):
+        """Remove an item from the offline queue.
+
+        Args:
+            queue_id: The queue item ID
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute("DELETE FROM offline_queue WHERE id = ?", (queue_id,))
+            self.db_conn.commit()
+
+    def update_offline_queue_error(self, queue_id: int, error: str):
+        """Update retry count and error for a queue item.
+
+        Args:
+            queue_id: The queue item ID
+            error: Error message
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                UPDATE offline_queue
+                SET retry_count = retry_count + 1, last_error = ?
+                WHERE id = ?
+                """,
+                (error, queue_id)
+            )
+            self.db_conn.commit()
+
+    def get_offline_queue_count(self) -> int:
+        """Get count of pending offline operations.
+
+        Returns:
+            int: Number of pending operations
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM offline_queue")
+            return cursor.fetchone()[0]
+
+    # =========================================================================
+    # Conflict Methods
+    # =========================================================================
+
+    def store_conflict(
+        self,
+        title: str,
+        local_version: dict,
+        remote_version: dict
+    ):
+        """Store a sync conflict for later resolution.
+
+        Args:
+            title: Tiddler title
+            local_version: Local tiddler data dict
+            remote_version: Remote tiddler data dict from S3
+        """
+        now = datetime.utcnow().isoformat() + 'Z'
+        local_json = json.dumps(local_version, ensure_ascii=False)
+        remote_json = json.dumps(remote_version, ensure_ascii=False)
+        local_modified = local_version.get('modified', '')
+        remote_modified = remote_version.get('modified', '')
+
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO conflicts (title, local_version, remote_version,
+                                      local_modified, remote_modified, detected_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(title) DO UPDATE SET
+                    local_version = ?,
+                    remote_version = ?,
+                    local_modified = ?,
+                    remote_modified = ?,
+                    detected_at = ?,
+                    resolved = 0,
+                    resolution = NULL
+                """,
+                (title, local_json, remote_json, local_modified, remote_modified, now,
+                 local_json, remote_json, local_modified, remote_modified, now)
+            )
+            self.db_conn.commit()
+            print(f"[TiddlerStore] Stored conflict for: {title}")
+
+    def get_conflicts(self) -> list[dict]:
+        """Get all unresolved conflicts.
+
+        Returns:
+            list of conflict dicts
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, title, local_version, remote_version,
+                       local_modified, remote_modified, detected_at
+                FROM conflicts
+                WHERE resolved = 0
+                ORDER BY detected_at DESC
+                """
+            )
+            rows = cursor.fetchall()
+
+            return [
+                {
+                    "id": row[0],
+                    "title": row[1],
+                    "local_version": json.loads(row[2]),
+                    "remote_version": json.loads(row[3]),
+                    "local_modified": row[4],
+                    "remote_modified": row[5],
+                    "detected_at": row[6]
+                }
+                for row in rows
+            ]
+
+    def resolve_conflict(self, title: str, resolution: str) -> dict:
+        """Resolve a conflict.
+
+        Args:
+            title: Tiddler title
+            resolution: 'keep_local', 'keep_remote', or 'merge'
+
+        Returns:
+            dict with the chosen version data
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+
+            # Get conflict data
+            cursor.execute(
+                """
+                SELECT local_version, remote_version
+                FROM conflicts WHERE title = ? AND resolved = 0
+                """,
+                (title,)
+            )
+            row = cursor.fetchone()
+
+            if not row:
+                return {"error": "Conflict not found"}
+
+            local_version = json.loads(row[0])
+            remote_version = json.loads(row[1])
+
+            # Mark as resolved
+            cursor.execute(
+                """
+                UPDATE conflicts
+                SET resolved = 1, resolution = ?
+                WHERE title = ?
+                """,
+                (resolution, title)
+            )
+            self.db_conn.commit()
+
+            # Return the chosen version
+            if resolution == 'keep_local':
+                return {"success": True, "chosen_version": local_version}
+            elif resolution == 'keep_remote':
+                return {"success": True, "chosen_version": remote_version}
+            else:
+                # For 'merge', return both for frontend handling
+                return {
+                    "success": True,
+                    "local_version": local_version,
+                    "remote_version": remote_version
+                }
+
+    def get_conflict_count(self) -> int:
+        """Get count of unresolved conflicts.
+
+        Returns:
+            int: Number of unresolved conflicts
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM conflicts WHERE resolved = 0")
+            return cursor.fetchone()[0]
 
     def close(self):
         """Close the database connection."""

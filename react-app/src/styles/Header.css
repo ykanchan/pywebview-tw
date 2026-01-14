@@ -74,6 +74,53 @@
   pointer-events: none;
 }
 
+/* Settings button with cloud icon */
+.settings-btn {
+  position: relative;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  padding: 0.5rem;
+  border-radius: var(--radius-md);
+  transition: all var(--transition-fast);
+}
+
+.settings-btn:hover {
+  background: var(--bg-tertiary, #e5e7eb);
+  color: var(--text-primary);
+  border-color: var(--primary-color);
+}
+
+.settings-btn.synced {
+  color: var(--success-color, #10b981);
+  border-color: var(--success-color, #10b981);
+}
+
+.settings-btn.synced:hover {
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.sync-indicator {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 10px;
+  height: 10px;
+  background: var(--success-color, #10b981);
+  border-radius: 50%;
+  border: 2px solid var(--bg-primary);
+  animation: pulse 2s infinite;
+}
+
+@keyframes pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.6;
+  }
+}
+
 /* Responsive design */
 @media (max-width: 768px) {
   .header {
