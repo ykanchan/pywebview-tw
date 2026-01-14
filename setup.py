@@ -26,7 +26,9 @@ def tree(src):
 
 APP = ["src/main.py"]
 DATA_FILES = tree("src/app") + tree("src/api") + tree("src/api")
-OPTIONS = {}
+OPTIONS = {
+    "includes": ["webview", "boto3", "cryptography", "pywebview"],
+}
 
 setup(
     app=APP,

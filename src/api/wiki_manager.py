@@ -277,3 +277,31 @@ class WikiManager:
                 return
 
         raise ValueError(f"Wiki not found: {wiki_id}")
+
+    def update_wiki(self, wiki_id: str, name: str = None, description: str = None) -> dict:
+        """Update wiki metadata.
+
+        Args:
+            wiki_id: UUID of the wiki
+            name: New name for the wiki (optional)
+            description: New description for the wiki (optional)
+
+        Returns:
+            dict: Updated wiki metadata
+
+        Raises:
+            ValueError: If wiki not found
+        """
+        metadata = self._load_metadata()
+
+        for wiki in metadata["wikis"]:
+            if wiki["id"] == wiki_id:
+                if name is not None:
+                    wiki["name"] = name.strip()
+                if description is not None:
+                    wiki["description"] = description.strip()
+                wiki["updated_at"] = datetime.utcnow().isoformat() + "Z"
+                self._save_metadata(metadata)
+                return wiki
+
+        raise ValueError(f"Wiki not found: {wiki_id}")

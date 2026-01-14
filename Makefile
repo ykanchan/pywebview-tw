@@ -15,6 +15,7 @@ build-apk: clean build-tw  build-react
 	./remote-build
 
 build-mac: clean build-tw build-react
+	rm -rf build/*
 	rm -rf dist/*
 	@echo "Building for macOS..."
 	python setup.py py2app 

@@ -476,12 +476,16 @@ class TiddlerStore:
             title: The tiddler title
             data: The tiddler data (for 'put' events)
         """
+        print(f"[TiddlerStore] _trigger_sync_callbacks: event={event}, title={title}, num_callbacks={len(self._sync_callbacks)}")
         for callback, events in self._sync_callbacks:
             if 'all' in events or event in events:
                 try:
+                    print(f"[TiddlerStore] Invoking callback for: {title}")
                     callback(event, title, data)
                 except Exception as e:
                     print(f"[TiddlerStore] Sync callback error: {e}")
+                    import traceback
+                    traceback.print_exc()
 
     # =========================================================================
     # S3 ETag Cache Methods

@@ -204,12 +204,17 @@ class WikiWindowAPI:
 
     def _init_s3_sync(self):
         """Initialize S3 sync if enabled for this wiki."""
+        print(f"[WikiWindowAPI] _init_s3_sync called for wiki {self.wiki_id}")
+        print(f"[WikiWindowAPI] s3_manager={self._s3_manager is not None}, credential_manager={self._credential_manager is not None}")
+
         if not self._s3_manager or not self._credential_manager:
-            print(f"[WikiWindowAPI] S3 sync not configured")
+            print(f"[WikiWindowAPI] S3 sync not configured - missing manager(s)")
             return
 
         # Check if S3 is enabled for this wiki
         wiki_config = self._credential_manager.get_wiki_s3_config(self.wiki_id)
+        print(f"[WikiWindowAPI] Wiki S3 config: {wiki_config}")
+
         if not wiki_config.get('s3_enabled'):
             print(f"[WikiWindowAPI] S3 sync not enabled for wiki {self.wiki_id}")
             return
@@ -223,14 +228,17 @@ class WikiWindowAPI:
             s3_manager=self._s3_manager,
             poll_interval=wiki_config.get('poll_interval_seconds', 30)
         )
+        print(f"[WikiWindowAPI] SyncCoordinator created")
 
         # Register for tiddler changes
         self._tiddler_store.register_sync_callback(
             self._on_tiddler_change, events=['put', 'delete']
         )
+        print(f"[WikiWindowAPI] Sync callback registered")
 
         # Start background sync
         self._sync_coordinator.start()
+        print(f"[WikiWindowAPI] Background sync started")
 
     def _on_tiddler_change(self, event: str, title: str, data: Optional[str] = None):
         """Handle tiddler change events for S3 sync.
@@ -240,8 +248,12 @@ class WikiWindowAPI:
             title: Tiddler title
             data: Tiddler JSON data (for 'put')
         """
+        print(f"[WikiWindowAPI] _on_tiddler_change called: event={event}, title={title}")
         if self._sync_coordinator:
+            print(f"[WikiWindowAPI] Queuing S3 push for: {title}")
             self._sync_coordinator.queue_push(title, event, data)
+        else:
+            print(f"[WikiWindowAPI] No sync coordinator - S3 sync not enabled")
 
     def get_s3_sync_status(self) -> dict:
         """Get current S3 sync status.
@@ -396,6 +408,26 @@ class MultiWikiApp:
             print(f"Error deleting wiki: {e}")
             raise
 
+    def update_wiki(self, wiki_id: str, name: str = None, description: str = None) -> dict:
+        """Update wiki metadata.
+
+        Args:
+            wiki_id: UUID of the wiki
+            name: New name for the wiki (optional)
+            description: New description for the wiki (optional)
+
+        Returns:
+            dict: Updated wiki metadata
+        """
+        try:
+            print(f"[API] update_wiki called: wiki_id={wiki_id}, name={name}")
+            result = self.wiki_manager.update_wiki(wiki_id, name, description)
+            print(f"[API] Updated wiki: {wiki_id}")
+            return result
+        except Exception as e:
+            print(f"[API] Error updating wiki: {e}")
+            raise
+
     def list_wikis(self) -> list:
         """List all wikis.
 
@@ -487,6 +519,7 @@ class MultiWikiApp:
 
                 # Create a dedicated API instance for this wiki window
                 # Pass S3 components if configured and unlocked
+                print(f"[API] S3 status: unlocked={self._s3_unlocked}, s3_manager={self._s3_manager is not None}")
                 wiki_api = WikiWindowAPI(
                     wiki_id,
                     str(abs_wiki_path),

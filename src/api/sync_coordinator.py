@@ -103,12 +103,15 @@ class SyncCoordinator:
 
     def _sync_loop(self):
         """Main sync loop running in background thread."""
+        print(f"[SyncCoordinator] Sync loop started for wiki {self.wiki_id}")
         while self._running:
             try:
+                print(f"[SyncCoordinator] Sync loop iteration - checking connectivity...")
                 # Check connectivity first
                 self._check_connectivity()
 
                 if self._online:
+                    print(f"[SyncCoordinator] Online - processing queues")
                     # Process offline queue first (from previous session)
                     self._process_offline_queue()
 
@@ -117,15 +120,21 @@ class SyncCoordinator:
 
                     # Poll for remote changes
                     self._poll_for_changes()
+                else:
+                    print(f"[SyncCoordinator] Offline - skipping sync")
 
                 # Wait for next poll interval or stop signal
+                print(f"[SyncCoordinator] Waiting {self.poll_interval}s for next sync...")
                 self._stop_event.wait(timeout=self.poll_interval)
 
             except Exception as e:
                 print(f"[SyncCoordinator] Sync loop error: {e}")
+                import traceback
+                traceback.print_exc()
                 self._handle_error('sync_loop', str(e))
                 # Wait before retrying
                 self._stop_event.wait(timeout=5.0)
+        print(f"[SyncCoordinator] Sync loop exited for wiki {self.wiki_id}")
 
     def _process_startup_queue(self):
         """Process any offline queue items from previous session."""
@@ -186,8 +195,10 @@ class SyncCoordinator:
             # Take all items and clear queue
             items = self._push_queue.copy()
             self._push_queue.clear()
+            print(f"[SyncCoordinator] Processing {len(items)} push queue items")
 
         for item in items:
+            print(f"[SyncCoordinator] Processing: {item['operation']} {item['title']}")
             try:
                 self._push_single(item)
             except NetworkError:

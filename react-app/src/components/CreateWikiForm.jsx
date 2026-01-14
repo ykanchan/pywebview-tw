@@ -1,13 +1,31 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import '../styles/CreateWikiForm.css';
 
-const CreateWikiForm = ({ onSubmit, onCancel }) => {
+const CreateWikiForm = ({ onSubmit, onCancel, s3Configured }) => {
   const [formData, setFormData] = useState({
     name: '',
-    description: ''
+    description: '',
+    s3Enabled: false
   });
   const [errors, setErrors] = useState({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [s3Available, setS3Available] = useState(false);
+
+  useEffect(() => {
+    // Check if S3 is configured and unlocked
+    checkS3Status();
+  }, [s3Configured]);
+
+  const checkS3Status = async () => {
+    try {
+      if (window.pywebview?.api?.get_s3_config) {
+        const config = await window.pywebview.api.get_s3_config();
+        setS3Available(config.configured && config.unlocked);
+      }
+    } catch (err) {
+      console.error('Failed to check S3 status:', err);
+    }
+  };
 
   const validateForm = () => {
     const newErrors = {};
@@ -104,6 +122,31 @@ const CreateWikiForm = ({ onSubmit, onCancel }) => {
               {errors.description && <span className="error-text">{errors.description}</span>}
               <span className="char-count">{formData.description.length}/200</span>
             </div>
+
+            {s3Available && (
+              <div className="form-group sync-toggle-group">
+                <label className="toggle-label">
+                  <div className="toggle-info">
+                    <span className="toggle-title">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
+                      </svg>
+                      Enable Cloud Sync
+                    </span>
+                    <span className="toggle-description">Sync this wiki to S3 for backup and multi-device access</span>
+                  </div>
+                  <label className="toggle-switch">
+                    <input
+                      type="checkbox"
+                      checked={formData.s3Enabled}
+                      onChange={(e) => handleInputChange('s3Enabled', e.target.checked)}
+                      disabled={isSubmitting}
+                    />
+                    <span className="toggle-slider"></span>
+                  </label>
+                </label>
+              </div>
+            )}
 
             {errors.submit && (
               <div className="error-message">

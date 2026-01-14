@@ -1,13 +1,13 @@
 import React from 'react';
 import '../styles/WikiCard.css';
 
-const WikiCard = ({ wiki, onOpen, onDelete }) => {
+const WikiCard = ({ wiki, onOpen, onDelete, onEdit }) => {
   const formatDate = (dateString) => {
     if (!dateString) return 'Never';
     const date = new Date(dateString);
-    return date.toLocaleDateString(undefined, { 
-      year: 'numeric', 
-      month: 'short', 
+    return date.toLocaleDateString(undefined, {
+      year: 'numeric',
+      month: 'short',
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit'
@@ -25,15 +25,24 @@ const WikiCard = ({ wiki, onOpen, onDelete }) => {
     <div className="wiki-card">
       <div className="wiki-card-header">
         <h3 className="wiki-title" title={wiki.name}>{wiki.name}</h3>
+        <div className="wiki-badges">
+          {wiki.s3_enabled && (
+            <span className="sync-badge" title="Cloud sync enabled">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
+              </svg>
+            </span>
+          )}
+        </div>
       </div>
-      
+
       <div className="wiki-card-body">
         {wiki.description && (
           <p className="wiki-description" title={wiki.description}>
             {wiki.description}
           </p>
         )}
-        
+
         <div className="wiki-meta">
           <div className="meta-item">
             <svg className="meta-icon" width="16" height="16" viewBox="0 0 16 16" fill="none">
@@ -42,7 +51,7 @@ const WikiCard = ({ wiki, onOpen, onDelete }) => {
             <span className="label">Created:</span>
             <span className="value">{formatDate(wiki.created_at)}</span>
           </div>
-          
+
           <div className="meta-item">
             <svg className="meta-icon" width="16" height="16" viewBox="0 0 16 16" fill="none">
               <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.5"/>
@@ -51,7 +60,7 @@ const WikiCard = ({ wiki, onOpen, onDelete }) => {
             <span className="label">Last opened:</span>
             <span className="value">{formatDate(wiki.last_opened)}</span>
           </div>
-          
+
           <div className="meta-item">
             <svg className="meta-icon" width="16" height="16" viewBox="0 0 16 16" fill="none">
               <path d="M9 2H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6L9 2z" stroke="currentColor" strokeWidth="1.5"/>
@@ -64,7 +73,7 @@ const WikiCard = ({ wiki, onOpen, onDelete }) => {
       </div>
 
       <div className="wiki-card-footer">
-        <button 
+        <button
           className="btn btn-primary btn-open"
           onClick={onOpen}
           title="Open wiki"
@@ -75,7 +84,17 @@ const WikiCard = ({ wiki, onOpen, onDelete }) => {
           </svg>
           Open
         </button>
-        <button 
+        <button
+          className="btn btn-secondary btn-edit"
+          onClick={onEdit}
+          title="Edit wiki"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M11.5 2.5l2 2M2 14l1-4 9-9 2 2-9 9-4 1z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+          </svg>
+          Edit
+        </button>
+        <button
           className="btn btn-danger btn-delete"
           onClick={onDelete}
           title="Delete wiki"

@@ -18,6 +18,10 @@
 .wiki-card-header {
   padding: var(--spacing-lg);
   border-bottom: 1px solid var(--border-color);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--spacing-sm);
 }
 
 .wiki-title {
@@ -28,6 +32,30 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  flex: 1;
+}
+
+.wiki-badges {
+  display: flex;
+  gap: var(--spacing-xs);
+  flex-shrink: 0;
+}
+
+.sync-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  color: white;
+  border-radius: 50%;
+  box-shadow: 0 2px 4px rgba(16, 185, 129, 0.3);
+}
+
+.sync-badge svg {
+  width: 14px;
+  height: 14px;
 }
 
 .wiki-card-body {
@@ -95,6 +123,10 @@
 
 .btn-open {
   flex: 2;
+}
+
+.btn-edit {
+  flex: 1;
 }
 
 .btn-delete {

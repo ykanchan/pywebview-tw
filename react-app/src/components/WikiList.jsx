@@ -2,7 +2,7 @@ import React from 'react';
 import WikiCard from './WikiCard';
 import '../styles/WikiList.css';
 
-const WikiList = ({ wikis, onOpenWiki, onDeleteWiki, loading }) => {
+const WikiList = ({ wikis, onOpenWiki, onDeleteWiki, onEditWiki, loading }) => {
   if (loading) {
     return (
       <div className="loading-container">
@@ -37,6 +37,7 @@ const WikiList = ({ wikis, onOpenWiki, onDeleteWiki, loading }) => {
             wiki={wiki}
             onOpen={() => onOpenWiki(wiki.id)}
             onDelete={() => onDeleteWiki(wiki.id)}
+            onEdit={() => onEditWiki(wiki)}
           />
         ))}
       </div>

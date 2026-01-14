@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import Header from './components/Header';
 import WikiList from './components/WikiList';
 import CreateWikiForm from './components/CreateWikiForm';
+import EditWikiModal from './components/EditWikiModal';
 import Footer from './components/Footer';
 import S3Settings from './components/S3Settings';
 import MasterPasswordModal from './components/MasterPasswordModal';
@@ -10,6 +11,8 @@ import './styles/App.css';
 function App() {
   const [wikis, setWikis] = useState([]);
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [showEditModal, setShowEditModal] = useState(false);
+  const [editingWiki, setEditingWiki] = useState(null);
   const [showS3Settings, setShowS3Settings] = useState(false);
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [s3Unlocked, setS3Unlocked] = useState(false);
@@ -70,13 +73,20 @@ function App() {
     setLoading(true);
     setError(null);
     try {
-      // Call list_wikis directly - PyWebView Proxy doesn't enumerate methods properly
-      const wikiList = await window.pywebview.api.list_wikis();
+      // Get wikis with S3 config info
+      const wikiList = await window.pywebview.api.get_all_wikis_s3_config();
       console.log('[React] Received wiki list:', wikiList);
       setWikis(wikiList);
     } catch (error) {
-      console.error('[React] Failed to load wikis:', error);
-      setError('Failed to load wikis. Please try again.');
+      // Fallback to list_wikis if get_all_wikis_s3_config fails
+      try {
+        const wikiList = await window.pywebview.api.list_wikis();
+        console.log('[React] Received wiki list (fallback):', wikiList);
+        setWikis(wikiList);
+      } catch (fallbackError) {
+        console.error('[React] Failed to load wikis:', fallbackError);
+        setError('Failed to load wikis. Please try again.');
+      }
     } finally {
       setLoading(false);
     }
@@ -86,7 +96,14 @@ function App() {
     try {
       setError(null);
       if (window.pywebview && window.pywebview.api) {
-        await window.pywebview.api.create_wiki(wikiData.name, wikiData.description);
+        // Create the wiki
+        const newWiki = await window.pywebview.api.create_wiki(wikiData.name, wikiData.description);
+
+        // Enable S3 sync if requested
+        if (wikiData.s3Enabled && newWiki.id) {
+          await window.pywebview.api.set_wiki_s3_enabled(newWiki.id, true);
+        }
+
         await loadWikis(); // Refresh list
         setShowCreateForm(false);
       } else {
@@ -99,12 +116,40 @@ function App() {
     }
   };
 
+  const handleEditWiki = (wiki) => {
+    setEditingWiki(wiki);
+    setShowEditModal(true);
+  };
+
+  const handleSaveWiki = async (wikiId, formData) => {
+    try {
+      setError(null);
+      if (window.pywebview && window.pywebview.api) {
+        // Update wiki metadata
+        await window.pywebview.api.update_wiki(wikiId, formData.name, formData.description);
+
+        // Update S3 sync setting
+        await window.pywebview.api.set_wiki_s3_enabled(wikiId, formData.s3Enabled);
+
+        await loadWikis(); // Refresh list
+        setShowEditModal(false);
+        setEditingWiki(null);
+      } else {
+        throw new Error('PyWebView API not available');
+      }
+    } catch (error) {
+      console.error('Failed to update wiki:', error);
+      setError('Failed to update wiki. Please try again.');
+      throw error;
+    }
+  };
+
   const handleOpenWiki = async (wikiId) => {
     try {
       setError(null);
       if (window.pywebview && window.pywebview.api) {
         const result = await window.pywebview.api.open_wiki(wikiId);
-        
+
         // On mobile, navigate to the wiki URL
         if (result.is_mobile && result.wiki_url) {
           console.log('[React] Mobile platform, navigating to wiki:', result.wiki_url);
@@ -156,7 +201,7 @@ function App() {
       {error && (
         <div className="error-banner">
           <span>{error}</span>
-          <button onClick={() => setError(null)}>×</button>
+          <button onClick={() => setError(null)}>&times;</button>
         </div>
       )}
 
@@ -164,12 +209,28 @@ function App() {
         <CreateWikiForm
           onSubmit={handleCreateWiki}
           onCancel={() => setShowCreateForm(false)}
+          s3Configured={s3Unlocked}
+        />
+      )}
+
+      {showEditModal && editingWiki && (
+        <EditWikiModal
+          wiki={editingWiki}
+          onSave={handleSaveWiki}
+          onCancel={() => {
+            setShowEditModal(false);
+            setEditingWiki(null);
+          }}
+          s3Configured={s3Unlocked}
         />
       )}
 
       {showS3Settings && (
         <S3Settings
-          onClose={() => setShowS3Settings(false)}
+          onClose={() => {
+            setShowS3Settings(false);
+            loadWikis(); // Refresh to get updated S3 status
+          }}
           wikis={wikis}
           onRefreshWikis={loadWikis}
         />
@@ -186,6 +247,7 @@ function App() {
         wikis={filteredWikis}
         onOpenWiki={handleOpenWiki}
         onDeleteWiki={handleDeleteWiki}
+        onEditWiki={handleEditWiki}
         loading={loading}
       />
 
