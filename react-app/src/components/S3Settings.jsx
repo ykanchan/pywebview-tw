@@ -27,7 +27,9 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [testResult, setTestResult] = useState(null);
+  const [syncResult, setSyncResult] = useState(null);
   const [error, setError] = useState(null);
   const [wikisWithS3, setWikisWithS3] = useState([]);
 
@@ -168,6 +170,35 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
     }
   };
 
+  const handleSyncRegistry = async () => {
+    setSyncResult(null);
+    setSyncing(true);
+
+    try {
+      const result = await window.pywebview.api.sync_registry();
+      console.log('[S3Settings] Sync result:', result);
+
+      if (result.success) {
+        const pull = result.pull || {};
+        const message = `Synced! Added: ${pull.added || 0}, Updated: ${pull.updated || 0}`;
+        setSyncResult({ success: true, message });
+
+        // Refresh wiki list
+        await loadWikisS3Config();
+        if (onRefreshWikis) {
+          onRefreshWikis();
+        }
+      } else {
+        setSyncResult({ success: false, message: result.error || 'Sync failed' });
+      }
+    } catch (err) {
+      console.error('Failed to sync registry:', err);
+      setSyncResult({ success: false, message: String(err) });
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="s3-settings-overlay">
@@ -197,6 +228,13 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
           <div className={`s3-test-result ${testResult.success ? 'success' : 'error'}`}>
             <span>{testResult.message || (testResult.success ? 'Connection successful!' : 'Connection failed')}</span>
             <button onClick={() => setTestResult(null)}>&times;</button>
+          </div>
+        )}
+
+        {syncResult && (
+          <div className={`s3-test-result ${syncResult.success ? 'success' : 'error'}`}>
+            <span>{syncResult.message}</span>
+            <button onClick={() => setSyncResult(null)}>&times;</button>
           </div>
         )}
 
@@ -318,6 +356,35 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
             )}
           </div>
         </form>
+
+        {existingConfig?.configured && existingConfig?.unlocked && (
+          <div className="form-section sync-actions">
+            <h3>Sync Wiki List</h3>
+            <p className="form-hint">
+              Sync your wiki list across devices. This downloads wikis from S3 and uploads your local wikis.
+            </p>
+            <button
+              type="button"
+              className="btn btn-primary sync-btn"
+              onClick={handleSyncRegistry}
+              disabled={syncing}
+            >
+              {syncing ? (
+                <>
+                  <span className="spinner-small"></span>
+                  Syncing...
+                </>
+              ) : (
+                <>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/>
+                  </svg>
+                  Sync Wiki List
+                </>
+              )}
+            </button>
+          </div>
+        )}
 
         {existingConfig?.configured && (
           <div className="form-section wiki-s3-settings">

@@ -6,6 +6,10 @@ import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from api.s3_sync_manager import S3SyncManager
 
 
 class WikiManager:
@@ -305,3 +309,186 @@ class WikiManager:
                 return wiki
 
         raise ValueError(f"Wiki not found: {wiki_id}")
+
+    # =========================================================================
+    # Registry Sync Methods (S3)
+    # =========================================================================
+
+    def sync_registry_from_s3(self, s3_manager: "S3SyncManager") -> dict:
+        """Sync wiki registry from S3 to local.
+
+        Merges remote wikis with local wikis. Remote wikis that don't exist
+        locally will be added (without the HTML file - just metadata).
+        Local wikis take precedence for conflicts (same wiki_id).
+
+        Args:
+            s3_manager: S3SyncManager instance
+
+        Returns:
+            dict with sync results: added, updated, unchanged counts
+        """
+        print("[WikiManager] Syncing registry from S3...")
+
+        result = {
+            "added": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "remote_wikis": [],
+            "needs_download": []  # Wiki IDs that need tiddler download
+        }
+
+        # Get remote registry
+        remote_data = s3_manager.get_registry()
+        if not remote_data:
+            print("[WikiManager] No registry found in S3")
+            return result
+
+        remote_registry = remote_data.get("registry", {})
+        remote_wikis = remote_registry.get("wikis", [])
+        print(f"[WikiManager] Found {len(remote_wikis)} wikis in S3 registry")
+
+        # Load local metadata
+        local_metadata = self._load_metadata()
+        local_wikis_by_id = {w["id"]: w for w in local_metadata["wikis"]}
+
+        for remote_wiki in remote_wikis:
+            wiki_id = remote_wiki.get("id")
+            if not wiki_id:
+                continue
+
+            result["remote_wikis"].append(wiki_id)
+
+            if wiki_id in local_wikis_by_id:
+                # Wiki exists locally - check if we need to update metadata
+                local_wiki = local_wikis_by_id[wiki_id]
+                remote_updated = remote_wiki.get("updated_at") or remote_wiki.get("created_at", "")
+                local_updated = local_wiki.get("updated_at") or local_wiki.get("created_at", "")
+
+                # Update local metadata if remote is newer
+                if remote_updated > local_updated:
+                    local_wiki["name"] = remote_wiki.get("name", local_wiki["name"])
+                    local_wiki["description"] = remote_wiki.get("description", local_wiki.get("description", ""))
+                    local_wiki["updated_at"] = remote_updated
+                    result["updated"] += 1
+                    print(f"[WikiManager] Updated wiki metadata: {wiki_id}")
+                else:
+                    result["unchanged"] += 1
+            else:
+                # New wiki from S3 - add to local metadata
+                # Generate a filename for it (HTML will be created from template)
+                new_filename = self._generate_unique_filename()
+                new_wiki = {
+                    "id": wiki_id,
+                    "name": remote_wiki.get("name", "Untitled Wiki"),
+                    "description": remote_wiki.get("description", ""),
+                    "filename": new_filename,
+                    "created_at": remote_wiki.get("created_at", datetime.utcnow().isoformat() + "Z"),
+                    "updated_at": remote_wiki.get("updated_at"),
+                    "last_opened": None,
+                    "file_size": 0,
+                    "synced_from_s3": True  # Mark as needing HTML creation
+                }
+                local_metadata["wikis"].append(new_wiki)
+                result["added"] += 1
+                result["needs_download"].append(wiki_id)
+                print(f"[WikiManager] Added wiki from S3: {wiki_id} ({new_wiki['name']})")
+
+        # Save updated metadata
+        self._save_metadata(local_metadata)
+        print(f"[WikiManager] Registry sync complete: added={result['added']}, updated={result['updated']}, unchanged={result['unchanged']}")
+
+        return result
+
+    def sync_registry_to_s3(self, s3_manager: "S3SyncManager", wiki_ids: Optional[list] = None) -> dict:
+        """Sync wiki registry from local to S3.
+
+        Uploads local wiki metadata to S3 registry. Only includes wikis
+        that have S3 sync enabled (if wiki_ids is provided).
+
+        Args:
+            s3_manager: S3SyncManager instance
+            wiki_ids: Optional list of wiki IDs to include. If None, all wikis are included.
+
+        Returns:
+            dict with sync results
+        """
+        print("[WikiManager] Syncing registry to S3...")
+
+        local_metadata = self._load_metadata()
+        local_wikis = local_metadata["wikis"]
+
+        # Filter to only S3-enabled wikis if wiki_ids provided
+        if wiki_ids is not None:
+            wikis_to_sync = [w for w in local_wikis if w["id"] in wiki_ids]
+        else:
+            wikis_to_sync = local_wikis
+
+        # Prepare registry for S3 (exclude local-only fields)
+        registry_wikis = []
+        for wiki in wikis_to_sync:
+            registry_wikis.append({
+                "id": wiki["id"],
+                "name": wiki["name"],
+                "description": wiki.get("description", ""),
+                "created_at": wiki.get("created_at"),
+                "updated_at": wiki.get("updated_at"),
+            })
+
+        registry = {
+            "wikis": registry_wikis,
+            "updated_at": datetime.utcnow().isoformat() + "Z"
+        }
+
+        # Get existing registry to merge
+        remote_data = s3_manager.get_registry()
+        if remote_data:
+            remote_registry = remote_data.get("registry", {})
+            remote_wikis = remote_registry.get("wikis", [])
+
+            # Merge: keep remote wikis not in our sync list
+            local_ids = {w["id"] for w in wikis_to_sync}
+            for remote_wiki in remote_wikis:
+                if remote_wiki.get("id") not in local_ids:
+                    registry["wikis"].append(remote_wiki)
+
+        # Upload registry
+        etag = s3_manager.put_registry(registry)
+        print(f"[WikiManager] Registry uploaded to S3, etag={etag}")
+
+        return {
+            "success": True,
+            "wikis_synced": len(wikis_to_sync),
+            "etag": etag
+        }
+
+    def create_wiki_from_s3(self, wiki_id: str) -> dict:
+        """Create a local wiki HTML file for a wiki synced from S3.
+
+        This is called after sync_registry_from_s3 identifies new wikis.
+        Creates the HTML file from template so tiddlers can be synced.
+
+        Args:
+            wiki_id: UUID of the wiki
+
+        Returns:
+            dict with wiki metadata
+        """
+        metadata = self._load_metadata()
+
+        for wiki in metadata["wikis"]:
+            if wiki["id"] == wiki_id:
+                wiki_path = self._get_wikis_dir() / wiki["filename"]
+
+                # Create HTML file if it doesn't exist
+                if not wiki_path.exists():
+                    base_template = self._get_base_template()
+                    if base_template.exists():
+                        shutil.copy(base_template, wiki_path)
+                        wiki["file_size"] = self._get_file_size(wiki_path)
+                        wiki.pop("synced_from_s3", None)  # Remove the marker
+                        self._save_metadata(metadata)
+                        print(f"[WikiManager] Created HTML file for S3 wiki: {wiki_id}")
+
+                return wiki
+
+        raise ValueError(f"Wiki not found in create_wiki_from_s3: {wiki_id}")

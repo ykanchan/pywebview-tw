@@ -56,10 +56,12 @@ function App() {
     }
   };
 
-  const handleS3Unlocked = () => {
+  const handleS3Unlocked = async () => {
     setShowPasswordModal(false);
     setS3Unlocked(true);
     console.log('[React] S3 sync unlocked');
+    // Reload wikis to show any new wikis synced from S3
+    await loadWikis();
   };
 
   const handleSkipS3 = () => {
@@ -150,10 +152,18 @@ function App() {
       if (window.pywebview && window.pywebview.api) {
         const result = await window.pywebview.api.open_wiki(wikiId);
 
-        // On mobile, navigate to the wiki URL
-        if (result.is_mobile && result.wiki_url) {
-          console.log('[React] Mobile platform, navigating to wiki:', result.wiki_url);
-          window.location.href = result.wiki_url;
+        // On mobile, Python uses load_url() to navigate, so we don't need to do anything
+        if (result.is_mobile) {
+          if (result.navigated) {
+            // Python already navigated using load_url(), nothing more to do
+            console.log('[React] Mobile: Python navigated via load_url()');
+          } else if (result.wiki_url) {
+            // Fallback: navigate manually if Python didn't
+            console.log('[React] Mobile: Navigating manually to:', result.wiki_url);
+            const baseUrl = window.location.href.replace(/\/[^\/]*$/, '/');
+            const fullUrl = baseUrl + result.wiki_url;
+            window.location.href = fullUrl;
+          }
         } else {
           console.log('[React] Desktop platform, wiki opened in new window');
         }

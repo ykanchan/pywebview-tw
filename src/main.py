@@ -360,6 +360,9 @@ class MultiWikiApp:
         # Track current wiki for save operations (used on mobile)
         self._current_wiki_id = None
 
+        # Mobile wiki API (used when navigating to wiki on mobile)
+        self._mobile_wiki_api: Optional[WikiWindowAPI] = None
+
         # S3 sync components
         self._credential_manager = CredentialManager(
             Path(self._base_path_str) / "app" / "data" / "s3_config.db"
@@ -499,23 +502,65 @@ class MultiWikiApp:
                 print(f"[API] sys.platform = {sys.platform}")
 
             if is_mobile:
-                # On mobile, return the wiki path for navigation
-                # The React app will handle navigation
-                print(f"[API] Mobile platform detected, returning wiki path")
+                # On mobile, we navigate the main window to the wiki
+                # We use PyWebView's load_url to ensure the API is properly injected
+                print(f"[API] Mobile platform detected, navigating main window")
+
                 # Set the current wiki ID for save operations
                 self._current_wiki_id = wiki_id
                 print(f"[API] Set current wiki ID to: {wiki_id}")
+
+                # Create WikiWindowAPI for this wiki (stores tiddler_store for sync)
+                abs_wiki_path = wiki_path.resolve()
+                print(f"[API] Absolute wiki path: {abs_wiki_path}")
+
+                # Store the wiki API as a mobile-specific instance
+                # This will be used for tiddler operations on mobile
+                self._mobile_wiki_api = WikiWindowAPI(
+                    wiki_id,
+                    str(abs_wiki_path),
+                    self.wiki_manager,
+                    s3_manager=self._s3_manager if self._s3_unlocked else None,
+                    credential_manager=self._credential_manager,
+                )
+
+                # Navigate the main window to the wiki
                 # PyWebView HTTP server root is app/, wikis are in app/data/wikis/
-                # So the URL is relative: data/wikis/filename.html
                 wiki_filename = wiki["filename"]
                 wiki_url = f"data/wikis/{wiki_filename}"
                 print(f"[API] Wiki URL (relative to app/): {wiki_url}")
+
+                # Use load_url to navigate - this ensures API injection
+                if self.window_manager.main_window:
+                    print(f"[API] Loading wiki URL in main window...")
+
+                    # Register a one-time loaded event to inject tiddlers
+                    def on_wiki_loaded():
+                        print(f"[API] Wiki page loaded, injecting tiddlers...")
+                        self.window_manager._inject_tiddlers_and_boot(
+                            self.window_manager.main_window,
+                            self._mobile_wiki_api
+                        )
+                        # Remove this handler after it fires
+                        try:
+                            self.window_manager.main_window.events.loaded -= on_wiki_loaded
+                        except:
+                            pass
+
+                    self.window_manager.main_window.events.loaded += on_wiki_loaded
+
+                    self.window_manager.main_window.load_url(wiki_url)
+                    print(f"[API] Wiki loaded via load_url()")
+                else:
+                    print(f"[API] ERROR: No main window available")
+
                 return {
                     "status": "success",
                     "wiki_id": wiki_id,
                     "wiki_url": wiki_url,
                     "wiki_name": wiki["name"],
                     "is_mobile": True,
+                    "navigated": True,  # Indicates Python already navigated
                 }
             else:
                 # On desktop, create new window
@@ -607,6 +652,63 @@ class MultiWikiApp:
         return sys.platform
 
     # =========================================================================
+    # Mobile Wiki API Proxy Methods
+    # These methods delegate to _mobile_wiki_api for TiddlyWiki sync on mobile
+    # =========================================================================
+
+    def get_updated_tiddlers(
+        self, since_timestamp: str = None, current_tiddlers: list = None
+    ) -> dict:
+        """Proxy to WikiWindowAPI.get_updated_tiddlers for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.get_updated_tiddlers(
+                since_timestamp, current_tiddlers
+            )
+        raise ValueError("No wiki is currently open on mobile")
+
+    def get_tiddler(self, title: str) -> str:
+        """Proxy to WikiWindowAPI.get_tiddler for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.get_tiddler(title)
+        raise ValueError("No wiki is currently open on mobile")
+
+    def put_tiddler(self, title: str, tiddler_json: str) -> dict:
+        """Proxy to WikiWindowAPI.put_tiddler for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.put_tiddler(title, tiddler_json)
+        raise ValueError("No wiki is currently open on mobile")
+
+    def delete_tiddler(self, title: str) -> dict:
+        """Proxy to WikiWindowAPI.delete_tiddler for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.delete_tiddler(title)
+        raise ValueError("No wiki is currently open on mobile")
+
+    def get_s3_sync_status(self) -> dict:
+        """Proxy to WikiWindowAPI.get_s3_sync_status for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.get_s3_sync_status()
+        return {"enabled": False, "message": "No wiki open"}
+
+    def get_conflicts(self) -> list:
+        """Proxy to WikiWindowAPI.get_conflicts for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.get_conflicts()
+        return []
+
+    def resolve_conflict(self, title: str, resolution: str) -> dict:
+        """Proxy to WikiWindowAPI.resolve_conflict for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.resolve_conflict(title, resolution)
+        raise ValueError("No wiki is currently open on mobile")
+
+    def force_sync(self) -> dict:
+        """Proxy to WikiWindowAPI.force_sync for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.force_sync()
+        return {"error": "No wiki open"}
+
+    # =========================================================================
     # S3 Configuration API Methods
     # =========================================================================
 
@@ -671,11 +773,12 @@ class MultiWikiApp:
             print(f"[API] Error unlocking S3: {e}")
             return {"success": False, "error": str(e)}
 
-    def _unlock_s3_internal(self, master_password: str) -> dict:
+    def _unlock_s3_internal(self, master_password: str, sync_registry: bool = True) -> dict:
         """Internal method to unlock S3 sync.
 
         Args:
             master_password: The master password
+            sync_registry: Whether to sync registry after unlocking (default: True)
 
         Returns:
             dict with success status
@@ -698,6 +801,18 @@ class MultiWikiApp:
 
         self._s3_unlocked = True
         print(f"[API] S3 sync unlocked successfully")
+
+        # Automatically sync registry after unlocking
+        if sync_registry:
+            try:
+                print("[API] Auto-syncing registry after unlock...")
+                sync_result = self.sync_registry()
+                print(f"[API] Registry sync result: {sync_result}")
+                return {"success": True, "registry_sync": sync_result}
+            except Exception as e:
+                print(f"[API] Registry sync failed (non-fatal): {e}")
+                return {"success": True, "registry_sync_error": str(e)}
+
         return {"success": True}
 
     def test_s3_connection(self, master_password: str = None) -> dict:
@@ -810,6 +925,109 @@ class MultiWikiApp:
             )
 
         return result
+
+    # =========================================================================
+    # Registry Sync API Methods
+    # =========================================================================
+
+    def sync_registry(self) -> dict:
+        """Sync wiki registry with S3.
+
+        Downloads remote registry, merges with local, then uploads.
+        Creates HTML files for any new wikis from S3.
+
+        Returns:
+            dict with sync results
+        """
+        if not self._s3_unlocked or not self._s3_manager:
+            return {"success": False, "error": "S3 not unlocked"}
+
+        try:
+            print("[API] Starting registry sync...")
+
+            # First, download and merge remote registry
+            pull_result = self.wiki_manager.sync_registry_from_s3(self._s3_manager)
+
+            # Create HTML files for new wikis and enable S3 for them
+            for wiki_id in pull_result.get("needs_download", []):
+                try:
+                    self.wiki_manager.create_wiki_from_s3(wiki_id)
+                    # Auto-enable S3 sync for wikis downloaded from S3
+                    self._credential_manager.set_wiki_s3_enabled(wiki_id, True)
+                    print(f"[API] Created and enabled S3 for wiki: {wiki_id}")
+                except Exception as e:
+                    print(f"[API] Error creating wiki from S3: {wiki_id}, {e}")
+
+            # Get list of S3-enabled wikis to upload
+            s3_enabled_wikis = self._credential_manager.get_all_s3_enabled_wikis()
+
+            # Upload local registry (only S3-enabled wikis)
+            push_result = self.wiki_manager.sync_registry_to_s3(
+                self._s3_manager, wiki_ids=s3_enabled_wikis
+            )
+
+            return {
+                "success": True,
+                "pull": pull_result,
+                "push": push_result
+            }
+
+        except Exception as e:
+            print(f"[API] Error syncing registry: {e}")
+            import traceback
+            traceback.print_exc()
+            return {"success": False, "error": str(e)}
+
+    def sync_registry_pull(self) -> dict:
+        """Pull wiki registry from S3 (download only).
+
+        Downloads remote registry and merges with local.
+
+        Returns:
+            dict with sync results
+        """
+        if not self._s3_unlocked or not self._s3_manager:
+            return {"success": False, "error": "S3 not unlocked"}
+
+        try:
+            result = self.wiki_manager.sync_registry_from_s3(self._s3_manager)
+
+            # Create HTML files for new wikis
+            for wiki_id in result.get("needs_download", []):
+                try:
+                    self.wiki_manager.create_wiki_from_s3(wiki_id)
+                    self._credential_manager.set_wiki_s3_enabled(wiki_id, True)
+                except Exception as e:
+                    print(f"[API] Error creating wiki from S3: {wiki_id}, {e}")
+
+            return {"success": True, **result}
+
+        except Exception as e:
+            print(f"[API] Error pulling registry: {e}")
+            return {"success": False, "error": str(e)}
+
+    def sync_registry_push(self) -> dict:
+        """Push wiki registry to S3 (upload only).
+
+        Uploads local wiki metadata for S3-enabled wikis.
+
+        Returns:
+            dict with sync results
+        """
+        if not self._s3_unlocked or not self._s3_manager:
+            return {"success": False, "error": "S3 not unlocked"}
+
+        try:
+            # Only sync S3-enabled wikis
+            s3_enabled_wikis = self._credential_manager.get_all_s3_enabled_wikis()
+            result = self.wiki_manager.sync_registry_to_s3(
+                self._s3_manager, wiki_ids=s3_enabled_wikis
+            )
+            return {"success": True, **result}
+
+        except Exception as e:
+            print(f"[API] Error pushing registry: {e}")
+            return {"success": False, "error": str(e)}
 
 
 def main():
