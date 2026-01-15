@@ -18,17 +18,17 @@ build-mac: clean build-tw build-react
 	rm -rf build/*
 	rm -rf dist/*
 	@echo "Building for macOS..."
-	python setup.py py2app 
+	python setup.py py2app clean --verbose
 	
 # Install APK to connected device
 install:
 	@echo "Installing APK..."
-	adb -s emulator-5556 install bin/*.apk
+	adb -s emulator-5554 install bin/*.apk
 
 # Show Python logs from device
 logs:
 	@echo "Showing Python logs (Ctrl+C to stop)..."
-	adb -s emulator-5556 logcat | grep -i python
+	adb -s emulator-5554 logcat | grep -i python
 
 build-tw:
 	cd plugin && tiddlywiki \

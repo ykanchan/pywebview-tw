@@ -16,9 +16,19 @@ from api.s3_sync_manager import (
     S3SyncManager,
     NetworkError,
     AuthenticationError,
-    ConfigurationError
+    ConfigurationError,
 )
 from api.sync_coordinator import SyncCoordinator
+
+###
+import os
+import sys
+
+framework_path = os.path.join(
+    sys._MEIPASS if hasattr(sys, "_MEIPASS") else ".", "Frameworks"
+)
+os.environ["DYLD_LIBRARY_PATH"] = f"{framework_path}:/opt/homebrew/opt/sqlite3/lib"
+###
 
 
 class WikiWindowAPI:
@@ -30,7 +40,7 @@ class WikiWindowAPI:
         wiki_path: str,
         wiki_manager: WikiManager,
         s3_manager: Optional[S3SyncManager] = None,
-        credential_manager: Optional[CredentialManager] = None
+        credential_manager: Optional[CredentialManager] = None,
     ):
         """Initialize API for a specific wiki window.
 
@@ -205,7 +215,9 @@ class WikiWindowAPI:
     def _init_s3_sync(self):
         """Initialize S3 sync if enabled for this wiki."""
         print(f"[WikiWindowAPI] _init_s3_sync called for wiki {self.wiki_id}")
-        print(f"[WikiWindowAPI] s3_manager={self._s3_manager is not None}, credential_manager={self._credential_manager is not None}")
+        print(
+            f"[WikiWindowAPI] s3_manager={self._s3_manager is not None}, credential_manager={self._credential_manager is not None}"
+        )
 
         if not self._s3_manager or not self._credential_manager:
             print(f"[WikiWindowAPI] S3 sync not configured - missing manager(s)")
@@ -215,7 +227,7 @@ class WikiWindowAPI:
         wiki_config = self._credential_manager.get_wiki_s3_config(self.wiki_id)
         print(f"[WikiWindowAPI] Wiki S3 config: {wiki_config}")
 
-        if not wiki_config.get('s3_enabled'):
+        if not wiki_config.get("s3_enabled"):
             print(f"[WikiWindowAPI] S3 sync not enabled for wiki {self.wiki_id}")
             return
 
@@ -226,13 +238,13 @@ class WikiWindowAPI:
             wiki_id=self.wiki_id,
             tiddler_store=self._tiddler_store,
             s3_manager=self._s3_manager,
-            poll_interval=wiki_config.get('poll_interval_seconds', 30)
+            poll_interval=wiki_config.get("poll_interval_seconds", 30),
         )
         print(f"[WikiWindowAPI] SyncCoordinator created")
 
         # Register for tiddler changes
         self._tiddler_store.register_sync_callback(
-            self._on_tiddler_change, events=['put', 'delete']
+            self._on_tiddler_change, events=["put", "delete"]
         )
         print(f"[WikiWindowAPI] Sync callback registered")
 
@@ -248,7 +260,9 @@ class WikiWindowAPI:
             title: Tiddler title
             data: Tiddler JSON data (for 'put')
         """
-        print(f"[WikiWindowAPI] _on_tiddler_change called: event={event}, title={title}")
+        print(
+            f"[WikiWindowAPI] _on_tiddler_change called: event={event}, title={title}"
+        )
         if self._sync_coordinator:
             print(f"[WikiWindowAPI] Queuing S3 push for: {title}")
             self._sync_coordinator.queue_push(title, event, data)
@@ -262,10 +276,7 @@ class WikiWindowAPI:
             dict with sync status information
         """
         if not self._sync_coordinator:
-            return {
-                "enabled": False,
-                "wiki_id": self.wiki_id
-            }
+            return {"enabled": False, "wiki_id": self.wiki_id}
         return self._sync_coordinator.get_sync_status()
 
     def get_conflicts(self) -> list:
@@ -289,26 +300,22 @@ class WikiWindowAPI:
         result = self._tiddler_store.resolve_conflict(title, resolution)
 
         # If keeping remote, update SQLite with remote version
-        if resolution == 'keep_remote' and result.get('success'):
+        if resolution == "keep_remote" and result.get("success"):
             import json
-            chosen = result['chosen_version']
-            self._tiddler_store.put_tiddler(
-                title, json.dumps(chosen), source='s3'
-            )
+
+            chosen = result["chosen_version"]
+            self._tiddler_store.put_tiddler(title, json.dumps(chosen), source="s3")
             # Push to S3 to confirm (remote already has it, but updates ETag)
             if self._sync_coordinator:
-                self._sync_coordinator.queue_push(
-                    title, 'put', json.dumps(chosen)
-                )
+                self._sync_coordinator.queue_push(title, "put", json.dumps(chosen))
 
         # If keeping local, push local version to S3
-        elif resolution == 'keep_local' and result.get('success'):
+        elif resolution == "keep_local" and result.get("success"):
             import json
-            chosen = result['chosen_version']
+
+            chosen = result["chosen_version"]
             if self._sync_coordinator:
-                self._sync_coordinator.queue_push(
-                    title, 'put', json.dumps(chosen)
-                )
+                self._sync_coordinator.queue_push(title, "put", json.dumps(chosen))
 
         return result
 
@@ -408,7 +415,9 @@ class MultiWikiApp:
             print(f"Error deleting wiki: {e}")
             raise
 
-    def update_wiki(self, wiki_id: str, name: str = None, description: str = None) -> dict:
+    def update_wiki(
+        self, wiki_id: str, name: str = None, description: str = None
+    ) -> dict:
         """Update wiki metadata.
 
         Args:
@@ -519,13 +528,15 @@ class MultiWikiApp:
 
                 # Create a dedicated API instance for this wiki window
                 # Pass S3 components if configured and unlocked
-                print(f"[API] S3 status: unlocked={self._s3_unlocked}, s3_manager={self._s3_manager is not None}")
+                print(
+                    f"[API] S3 status: unlocked={self._s3_unlocked}, s3_manager={self._s3_manager is not None}"
+                )
                 wiki_api = WikiWindowAPI(
                     wiki_id,
                     str(abs_wiki_path),
                     self.wiki_manager,
                     s3_manager=self._s3_manager if self._s3_unlocked else None,
-                    credential_manager=self._credential_manager
+                    credential_manager=self._credential_manager,
                 )
 
                 self.window_manager.create_wiki_window(
@@ -606,7 +617,7 @@ class MultiWikiApp:
             dict with S3 configuration status
         """
         config = self._credential_manager.get_config_without_secrets()
-        config['unlocked'] = self._s3_unlocked
+        config["unlocked"] = self._s3_unlocked
         return config
 
     def save_s3_config(
@@ -615,7 +626,7 @@ class MultiWikiApp:
         region: str,
         access_key: str,
         secret_key: str,
-        master_password: str
+        master_password: str,
     ) -> dict:
         """Save S3 configuration with encrypted credentials.
 
@@ -679,10 +690,10 @@ class MultiWikiApp:
         creds = self._credential_manager.get_credentials(master_password)
 
         self._s3_manager = S3SyncManager(
-            access_key=creds['access_key'],
-            secret_key=creds['secret_key'],
-            bucket=creds['bucket'],
-            region=creds['region']
+            access_key=creds["access_key"],
+            secret_key=creds["secret_key"],
+            bucket=creds["bucket"],
+            region=creds["region"],
         )
 
         self._s3_unlocked = True
@@ -711,7 +722,7 @@ class MultiWikiApp:
 
             # Try to unlock and test
             unlock_result = self._unlock_s3_internal(master_password)
-            if not unlock_result.get('success'):
+            if not unlock_result.get("success"):
                 return unlock_result
 
             result = self._s3_manager.test_connection()
@@ -789,12 +800,14 @@ class MultiWikiApp:
         result = []
 
         for wiki in wikis:
-            s3_config = self._credential_manager.get_wiki_s3_config(wiki['id'])
-            result.append({
-                **wiki,
-                's3_enabled': s3_config.get('s3_enabled', False),
-                'last_sync': s3_config.get('last_registry_sync')
-            })
+            s3_config = self._credential_manager.get_wiki_s3_config(wiki["id"])
+            result.append(
+                {
+                    **wiki,
+                    "s3_enabled": s3_config.get("s3_enabled", False),
+                    "last_sync": s3_config.get("last_registry_sync"),
+                }
+            )
 
         return result
 
@@ -843,7 +856,7 @@ def main():
 
     # Start the application with SSL enabled for Android compatibility
     # This uses HTTPS with a self-signed certificate, which Android accepts
-    webview.start(on_loaded, debug=True, ssl=True)
+    webview.start(on_loaded, ssl=True)
 
 
 if __name__ == "__main__":

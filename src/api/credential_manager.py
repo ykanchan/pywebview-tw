@@ -15,6 +15,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from cryptography.hazmat.backends import default_backend
 
 
 class CredentialManager:
@@ -81,6 +82,7 @@ class CredentialManager:
             length=32,
             salt=salt,
             iterations=480000,  # OWASP recommended minimum
+            backend=default_backend()  # Required for older cryptography versions
         )
         key = base64.urlsafe_b64encode(kdf.derive(password.encode()))
         return key

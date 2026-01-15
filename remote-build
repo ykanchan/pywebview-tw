@@ -13,7 +13,7 @@ ssh $server rm $folder/bin/*
 rsync -avP . $server:~/$folder --exclude=".*" --exclude="build" --exclude="plans" --exclude="dist" --exclude="__pycache__" --exclude=".idea" --exclude="*.pyc" --exclude="remote-build" --exclude="Makefile" --exclude="plugin"  
 
 # run buildozer
-ssh $server /bin/sh -c "PATH=$PATH:~/.local/bin; cd $folder; source ~/.local/bin/activate; yes | ~/.local/bin/buildozer android debug" && \
+ssh $server /bin/sh -c "PATH=$PATH:~/.local/bin; cd $folder; source ~/.local/bin/activate; ~/.local/bin/pip install -r requirements.txt;  yes | ~/.local/bin/buildozer android debug" && \
 
 
 # copy built apk back
