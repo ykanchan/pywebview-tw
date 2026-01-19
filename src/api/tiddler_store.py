@@ -476,6 +476,11 @@ class TiddlerStore:
             title: The tiddler title
             data: The tiddler data (for 'put' events)
         """
+        # Skip phantom tiddlers - they should not be synced to S3
+        if title.startswith('$:/DeletedTiddlers/'):
+            print(f"[TiddlerStore] Skipping sync callback for phantom tiddler: {title}")
+            return
+
         print(f"[TiddlerStore] _trigger_sync_callbacks: event={event}, title={title}, num_callbacks={len(self._sync_callbacks)}")
         for callback, events in self._sync_callbacks:
             if 'all' in events or event in events:

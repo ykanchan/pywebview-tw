@@ -229,6 +229,163 @@ PyWebViewSyncAdaptor.prototype.forceSync = function () {
         });
 };
 
+// =========================================================================
+// Version History Methods
+// =========================================================================
+
+/**
+ * Get version history for a tiddler from S3
+ * @param {string} title - Tiddler title
+ * @param {number} limit - Maximum number of versions to return (default: 20)
+ * @returns {Promise<Array>} Array of version metadata objects
+ */
+PyWebViewSyncAdaptor.prototype.getTiddlerVersionHistory = function (title, limit) {
+    var self = this;
+    limit = limit || 20;
+
+    if (!this.isReady()) {
+        return Promise.reject("PyWebView API not available");
+    }
+
+    if (typeof pywebview.api.get_tiddler_version_history !== "function") {
+        return Promise.reject("get_tiddler_version_history API not available");
+    }
+
+    return pywebview.api.get_tiddler_version_history(title, limit)
+        .then(function (result) {
+            if (result.error) {
+                throw new Error(result.error);
+            }
+            self.logger.log("Got version history for:", title, result.versions.length, "versions");
+            return result.versions;
+        })
+        .catch(function (err) {
+            self.logger.log("Error getting version history for:", title, err);
+            throw err;
+        });
+};
+
+/**
+ * Get a specific version of a tiddler from S3
+ * @param {string} title - Tiddler title
+ * @param {string} versionId - S3 VersionId to retrieve
+ * @returns {Promise<Object>} Tiddler object
+ */
+PyWebViewSyncAdaptor.prototype.getTiddlerVersion = function (title, versionId) {
+    var self = this;
+
+    if (!this.isReady()) {
+        return Promise.reject("PyWebView API not available");
+    }
+
+    if (typeof pywebview.api.get_tiddler_version !== "function") {
+        return Promise.reject("get_tiddler_version API not available");
+    }
+
+    return pywebview.api.get_tiddler_version(title, versionId)
+        .then(function (result) {
+            if (result.error) {
+                throw new Error(result.error);
+            }
+            self.logger.log("Got version:", title, versionId);
+            // Return the tiddler object directly
+            return result.tiddler;
+        })
+        .catch(function (err) {
+            self.logger.log("Error getting version:", title, versionId, err);
+            throw err;
+        });
+};
+
+/**
+ * Compare two versions of a tiddler
+ * @param {string} title - Tiddler title
+ * @param {string} versionIdOld - VersionId of older version
+ * @param {string} versionIdNew - VersionId of newer version
+ * @returns {Promise<Object>} Comparison result with old, new, and change flags
+ */
+PyWebViewSyncAdaptor.prototype.compareTiddlerVersions = function (title, versionIdOld, versionIdNew) {
+    var self = this;
+
+    if (!this.isReady()) {
+        return Promise.reject("PyWebView API not available");
+    }
+
+    if (typeof pywebview.api.compare_tiddler_versions !== "function") {
+        return Promise.reject("compare_tiddler_versions API not available");
+    }
+
+    return pywebview.api.compare_tiddler_versions(title, versionIdOld, versionIdNew)
+        .then(function (result) {
+            if (result.error) {
+                throw new Error(result.error);
+            }
+            self.logger.log("Compared versions for:", title);
+            return result;
+        })
+        .catch(function (err) {
+            self.logger.log("Error comparing versions for:", title, err);
+            throw err;
+        });
+};
+
+/**
+ * Restore a tiddler to a specific version from S3
+ * @param {string} title - Tiddler title (may be phantom tiddler)
+ * @param {string} versionId - S3 VersionId to restore from
+ * @returns {Promise<Object>} Result with restored tiddler
+ */
+PyWebViewSyncAdaptor.prototype.restoreTiddlerFromVersion = function (title, versionId) {
+    var self = this;
+
+    if (!this.isReady()) {
+        return Promise.reject("PyWebView API not available");
+    }
+
+    if (typeof pywebview.api.get_tiddler_version !== "function") {
+        return Promise.reject("get_tiddler_version API not available");
+    }
+
+    // Check if this is a phantom tiddler
+    var isPhantom = title.startsWith('$:/DeletedTiddlers/');
+    var restoreTitle = isPhantom ? title.substring(18) : title;
+
+    return pywebview.api.get_tiddler_version(title, versionId)
+        .then(function (result) {
+            if (result.error) {
+                throw new Error(result.error);
+            }
+
+            // Update the tiddler title to the restore title
+            var tiddlerData = result.tiddler;
+            tiddlerData.title = restoreTitle;
+
+            // Add the restored tiddler to TiddlyWiki's store
+            // This triggers: TiddlyWiki -> syncadaptor.saveTiddler -> SQLite -> S3
+            $tw.wiki.addTiddler(new $tw.Tiddler(tiddlerData));
+            self.logger.log("Restored tiddler to TiddlyWiki:", restoreTitle, "from version:", versionId);
+
+            // If this was a phantom tiddler, delete it from TiddlyWiki
+            if (isPhantom) {
+                $tw.wiki.deleteTiddler(title);
+                self.logger.log("Deleted phantom tiddler:", title);
+            }
+
+            // TiddlyWiki automatically refreshes UI after addTiddler/deleteTiddler
+            // No manual refresh() call needed
+
+            return {
+                success: true,
+                restored_title: restoreTitle,
+                version_id: versionId
+            };
+        })
+        .catch(function (err) {
+            self.logger.log("Error restoring version:", title, versionId, err);
+            throw err;
+        });
+};
+
 if ($tw.browser) {
     exports.adaptorClass = PyWebViewSyncAdaptor;
 }

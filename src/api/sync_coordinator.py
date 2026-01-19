@@ -320,8 +320,47 @@ class SyncCoordinator:
             except S3SyncError as e:
                 print(f"[SyncCoordinator] Error downloading {title_hash}: {e}")
 
-        # Delete locally removed tiddlers
+        # Handle deleted tiddlers
         for title in to_delete_local:
+            # Check if tiddler has version history before deleting
+            try:
+                title_hash = self.s3_manager.title_to_hash(title)
+                versions = self.s3_manager.get_tiddler_versions(
+                    self.wiki_id, title_hash, limit=10
+                )
+
+                # Filter out delete markers to count real versions
+                real_versions = [v for v in versions if not v['is_delete_marker']]
+
+                if real_versions:
+                    # Tiddler has version history - create phantom tiddler
+                    phantom_title = f"$:/DeletedTiddlers/{title}"
+
+                    # Get latest delete marker timestamp if available
+                    delete_markers = [v for v in versions if v['is_delete_marker']]
+                    deleted_at = delete_markers[0]['last_modified'] if delete_markers else datetime.utcnow().isoformat() + 'Z'
+
+                    phantom_data = {
+                        "title": phantom_title,
+                        "original_title": title,
+                        "deleted_at": deleted_at,
+                        "version_count": len(real_versions),
+                        "tags": ["$:/tags/DeletedTiddler"],
+                        "text": f"This tiddler was deleted but has {len(real_versions)} version(s) in S3 history.\n\nYou can restore a previous version using the version history interface.",
+                        "type": "text/vnd.tiddlywiki"
+                    }
+                    phantom_json = json.dumps(phantom_data)
+
+                    # Store phantom (source='s3' to prevent sync)
+                    self.tiddler_store.put_tiddler(phantom_title, phantom_json, source='s3')
+                    print(f"[SyncCoordinator] Created phantom tiddler for deleted: {title} ({len(real_versions)} versions)")
+                else:
+                    print(f"[SyncCoordinator] Tiddler {title} has no version history, skipping phantom creation")
+
+            except Exception as e:
+                print(f"[SyncCoordinator] Error checking version history for {title}: {e}")
+
+            # Delete the original tiddler
             self.tiddler_store.delete_tiddler(title, source='s3')
             self.tiddler_store.delete_etag_cache(title)
             print(f"[SyncCoordinator] Deleted locally (removed from S3): {title}")

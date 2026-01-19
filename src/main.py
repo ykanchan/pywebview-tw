@@ -384,6 +384,144 @@ class WikiWindowAPI:
             self._sync_coordinator.stop()
             print(f"[WikiWindowAPI] Stopped S3 sync for wiki {self.wiki_id}")
 
+    # =========================================================================
+    # Version History Methods
+    # =========================================================================
+
+    def get_tiddler_version_history(self, title: str, limit: int = 20) -> dict:
+        """Get version history for a tiddler from S3.
+
+        Args:
+            title: Tiddler title
+            limit: Maximum number of versions to return (default: 20)
+
+        Returns:
+            dict with versions list or error:
+            {
+                'versions': [
+                    {
+                        'version_id': str,
+                        'etag': str,
+                        'last_modified': str,
+                        'size': int,
+                        'is_delete_marker': bool,
+                        'is_latest': bool
+                    },
+                    ...
+                ]
+            }
+            or {'error': str} if S3 not enabled or error occurs
+        """
+        if not self._s3_manager:
+            return {"error": "S3 sync not enabled"}
+
+        try:
+            # Convert title to hash
+            title_hash = self._s3_manager.title_to_hash(title)
+
+            # Get versions from S3
+            versions = self._s3_manager.get_tiddler_versions(
+                self.wiki_id, title_hash, limit
+            )
+
+            return {"versions": versions}
+
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error getting version history for {title}: {e}")
+            import traceback
+            traceback.print_exc()
+            return {"error": str(e)}
+
+    def get_tiddler_version(self, title: str, version_id: str) -> dict:
+        """Get a specific version of a tiddler from S3.
+
+        Args:
+            title: Tiddler title
+            version_id: S3 VersionId to retrieve
+
+        Returns:
+            dict with tiddler data or error:
+            {
+                'tiddler': dict,  # Full tiddler as object
+                'version_id': str,
+                'last_modified': str,
+                'is_latest': bool
+            }
+            or {'error': str} if S3 not enabled or version not found
+        """
+        if not self._s3_manager:
+            return {"error": "S3 sync not enabled"}
+
+        try:
+            # Convert title to hash
+            title_hash = self._s3_manager.title_to_hash(title)
+
+            # Download specific version
+            result = self._s3_manager.download_tiddler_version(
+                self.wiki_id, title_hash, version_id
+            )
+
+            if not result:
+                return {"error": f"Version not found: {version_id}"}
+
+            return {
+                "tiddler": result['tiddler_data'],
+                "version_id": result['version_id'],
+                "last_modified": result['last_modified'],
+                "is_latest": result['is_latest']
+            }
+
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error getting version {version_id} for {title}: {e}")
+            import traceback
+            traceback.print_exc()
+            return {"error": str(e)}
+
+    def compare_tiddler_versions(
+        self, title: str, version_id_old: str, version_id_new: str
+    ) -> dict:
+        """Compare two versions of a tiddler.
+
+        Args:
+            title: Tiddler title
+            version_id_old: VersionId of older version
+            version_id_new: VersionId of newer version
+
+        Returns:
+            dict with comparison results or error:
+            {
+                'old': {...},
+                'new': {...},
+                'text_changed': bool,
+                'tags_changed': bool,
+                'fields_changed': list[str]
+            }
+            or {'error': str} if S3 not enabled or versions not found
+        """
+        if not self._s3_manager:
+            return {"error": "S3 sync not enabled"}
+
+        try:
+            # Convert title to hash
+            title_hash = self._s3_manager.title_to_hash(title)
+
+            # Compare versions
+            result = self._s3_manager.compare_tiddler_versions(
+                self.wiki_id, title_hash, version_id_old, version_id_new
+            )
+
+            if not result:
+                return {"error": "One or both versions not found"}
+
+            return result
+
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error comparing versions for {title}: {e}")
+            import traceback
+            traceback.print_exc()
+            return {"error": str(e)}
+
+
 
 class MultiWikiApp:
     """Main application class for multi-wiki TiddlyWiki manager."""

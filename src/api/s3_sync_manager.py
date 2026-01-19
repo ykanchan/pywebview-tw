@@ -16,28 +16,34 @@ from botocore.exceptions import ClientError, EndpointConnectionError, NoCredenti
 
 class S3SyncError(Exception):
     """Base exception for S3 sync errors."""
+
     pass
 
 
 class NetworkError(S3SyncError):
     """Network connectivity error."""
+
     pass
 
 
 class AuthenticationError(S3SyncError):
     """Authentication/credentials error."""
+
     pass
 
 
 class ConfigurationError(S3SyncError):
     """S3 configuration error (bucket not found, etc.)."""
+
     pass
 
 
 class S3SyncManager:
     """Manages all S3 operations using boto3."""
 
-    def __init__(self, access_key: str, secret_key: str, bucket: str, region: str = 'us-east-1'):
+    def __init__(
+        self, access_key: str, secret_key: str, bucket: str, region: str = "us-east-1"
+    ):
         """Initialize with S3 credentials.
 
         Args:
@@ -50,10 +56,10 @@ class S3SyncManager:
         self.region = region
 
         self._client = boto3.client(
-            's3',
+            "s3",
             aws_access_key_id=access_key,
             aws_secret_access_key=secret_key,
-            region_name=region
+            region_name=region,
         )
 
     @staticmethod
@@ -66,7 +72,7 @@ class S3SyncManager:
         Returns:
             SHA256 hash of the title
         """
-        return hashlib.sha256(title.encode('utf-8')).hexdigest()
+        return hashlib.sha256(title.encode("utf-8")).hexdigest()
 
     def _get_tiddler_key(self, wiki_id: str, title_hash: str) -> str:
         """Get S3 key for a tiddler.
@@ -92,14 +98,20 @@ class S3SyncManager:
             ConfigurationError: For config-related errors
             S3SyncError: For other errors
         """
-        error_code = error.response.get('Error', {}).get('Code', '')
-        error_message = error.response.get('Error', {}).get('Message', str(error))
+        error_code = error.response.get("Error", {}).get("Code", "")
+        error_message = error.response.get("Error", {}).get("Message", str(error))
 
-        if error_code in ['InvalidAccessKeyId', 'SignatureDoesNotMatch', 'AccessDenied']:
-            raise AuthenticationError(f"Authentication failed during {operation}: {error_message}")
-        elif error_code in ['NoSuchBucket']:
+        if error_code in [
+            "InvalidAccessKeyId",
+            "SignatureDoesNotMatch",
+            "AccessDenied",
+        ]:
+            raise AuthenticationError(
+                f"Authentication failed during {operation}: {error_message}"
+            )
+        elif error_code in ["NoSuchBucket"]:
             raise ConfigurationError(f"Bucket '{self.bucket}' not found")
-        elif error_code == 'NoSuchKey':
+        elif error_code == "NoSuchKey":
             return None  # Object doesn't exist, not an error
         else:
             raise S3SyncError(f"S3 error during {operation}: {error_message}")
@@ -120,7 +132,9 @@ class S3SyncManager:
             return {"success": True, "message": "Connection successful"}
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
@@ -148,29 +162,31 @@ class S3SyncManager:
         # Parse tiddler to get modified timestamp for metadata
         try:
             tiddler_data = json.loads(tiddler_json)
-            modified = tiddler_data.get('modified', '')
+            modified = tiddler_data.get("modified", "")
         except json.JSONDecodeError:
-            modified = ''
+            modified = ""
 
         try:
             response = self._client.put_object(
                 Bucket=self.bucket,
                 Key=s3_key,
-                Body=tiddler_json.encode('utf-8'),
-                ContentType='application/json',
+                Body=tiddler_json.encode("utf-8"),
+                ContentType="application/json",
                 Metadata={
-                    'title': title[:256],  # S3 metadata has size limits
-                    'modified': modified,
-                    'title-hash': title_hash
-                }
+                    "title": title[:256],  # S3 metadata has size limits
+                    "modified": modified,
+                    "title-hash": title_hash,
+                },
             )
 
             # Return ETag (remove quotes if present)
-            etag = response.get('ETag', '').strip('"')
+            etag = response.get("ETag", "").strip('"')
             return etag
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
@@ -194,26 +210,25 @@ class S3SyncManager:
         s3_key = self._get_tiddler_key(wiki_id, title_hash)
 
         try:
-            response = self._client.get_object(
-                Bucket=self.bucket,
-                Key=s3_key
-            )
+            response = self._client.get_object(Bucket=self.bucket, Key=s3_key)
 
-            body = response['Body'].read().decode('utf-8')
-            etag = response.get('ETag', '').strip('"')
+            body = response["Body"].read().decode("utf-8")
+            etag = response.get("ETag", "").strip('"')
 
             return {
                 "tiddler_data": json.loads(body),
                 "tiddler_json": body,
-                "etag": etag
+                "etag": etag,
             }
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
-            if e.response.get('Error', {}).get('Code') == 'NoSuchKey':
+            if e.response.get("Error", {}).get("Code") == "NoSuchKey":
                 return None
             self._handle_client_error(e, f"download tiddler {title_hash}")
 
@@ -235,14 +250,13 @@ class S3SyncManager:
         s3_key = self._get_tiddler_key(wiki_id, title_hash)
 
         try:
-            self._client.delete_object(
-                Bucket=self.bucket,
-                Key=s3_key
-            )
+            self._client.delete_object(Bucket=self.bucket, Key=s3_key)
             return True
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
@@ -268,24 +282,26 @@ class S3SyncManager:
         result = {}
 
         try:
-            paginator = self._client.get_paginator('list_objects_v2')
+            paginator = self._client.get_paginator("list_objects_v2")
             pages = paginator.paginate(Bucket=self.bucket, Prefix=prefix)
 
             for page in pages:
-                for obj in page.get('Contents', []):
-                    key = obj['Key']
-                    etag = obj['ETag'].strip('"')
+                for obj in page.get("Contents", []):
+                    key = obj["Key"]
+                    etag = obj["ETag"].strip('"')
 
                     # Extract title_hash from key
                     # Key format: wikis/{wiki_id}/tiddlers/{title_hash}.json
-                    if key.endswith('.json'):
-                        title_hash = key.split('/')[-1].replace('.json', '')
+                    if key.endswith(".json"):
+                        title_hash = key.split("/")[-1].replace(".json", "")
                         result[title_hash] = etag
 
             return result
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
@@ -303,25 +319,21 @@ class S3SyncManager:
             S3SyncError: For other S3 errors
         """
         try:
-            response = self._client.get_object(
-                Bucket=self.bucket,
-                Key='registry.json'
-            )
+            response = self._client.get_object(Bucket=self.bucket, Key="registry.json")
 
-            body = response['Body'].read().decode('utf-8')
-            etag = response.get('ETag', '').strip('"')
+            body = response["Body"].read().decode("utf-8")
+            etag = response.get("ETag", "").strip('"')
 
-            return {
-                "registry": json.loads(body),
-                "etag": etag
-            }
+            return {"registry": json.loads(body), "etag": etag}
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
-            if e.response.get('Error', {}).get('Code') == 'NoSuchKey':
+            if e.response.get("Error", {}).get("Code") == "NoSuchKey":
                 return None
             self._handle_client_error(e, "get registry")
 
@@ -344,18 +356,18 @@ class S3SyncManager:
         try:
             response = self._client.put_object(
                 Bucket=self.bucket,
-                Key='registry.json',
-                Body=registry_json.encode('utf-8'),
-                ContentType='application/json',
-                Metadata={
-                    'updated_at': datetime.utcnow().isoformat() + 'Z'
-                }
+                Key="registry.json",
+                Body=registry_json.encode("utf-8"),
+                ContentType="application/json",
+                Metadata={"updated_at": datetime.utcnow().isoformat() + "Z"},
             )
 
-            return response.get('ETag', '').strip('"')
+            return response.get("ETag", "").strip('"')
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
@@ -379,18 +391,17 @@ class S3SyncManager:
         s3_key = self._get_tiddler_key(wiki_id, title_hash)
 
         try:
-            response = self._client.head_object(
-                Bucket=self.bucket,
-                Key=s3_key
-            )
-            return response.get('ETag', '').strip('"')
+            response = self._client.head_object(Bucket=self.bucket, Key=s3_key)
+            return response.get("ETag", "").strip('"')
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
-            if e.response.get('Error', {}).get('Code') == '404':
+            if e.response.get("Error", {}).get("Code") == "404":
                 return None
             self._handle_client_error(e, f"get etag for {title_hash}")
 
@@ -414,7 +425,7 @@ class S3SyncManager:
         for title_hash in title_hashes:
             tiddler = self.download_tiddler(wiki_id, title_hash)
             if tiddler:
-                tiddler['title_hash'] = title_hash
+                tiddler["title_hash"] = title_hash
                 results.append(tiddler)
 
         return results
@@ -432,14 +443,14 @@ class S3SyncManager:
 
         try:
             response = self._client.list_objects_v2(
-                Bucket=self.bucket,
-                Prefix=prefix,
-                MaxKeys=1
+                Bucket=self.bucket, Prefix=prefix, MaxKeys=1
             )
-            return response.get('KeyCount', 0) > 0
+            return response.get("KeyCount", 0) > 0
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
@@ -463,23 +474,26 @@ class S3SyncManager:
         deleted_count = 0
 
         try:
-            paginator = self._client.get_paginator('list_objects_v2')
+            paginator = self._client.get_paginator("list_objects_v2")
             pages = paginator.paginate(Bucket=self.bucket, Prefix=prefix)
 
             for page in pages:
-                objects_to_delete = [{'Key': obj['Key']} for obj in page.get('Contents', [])]
+                objects_to_delete = [
+                    {"Key": obj["Key"]} for obj in page.get("Contents", [])
+                ]
 
                 if objects_to_delete:
                     self._client.delete_objects(
-                        Bucket=self.bucket,
-                        Delete={'Objects': objects_to_delete}
+                        Bucket=self.bucket, Delete={"Objects": objects_to_delete}
                     )
                     deleted_count += len(objects_to_delete)
 
             return {"success": True, "deleted_count": deleted_count}
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
@@ -521,20 +535,22 @@ class S3SyncManager:
             response = self._client.put_object(
                 Bucket=self.bucket,
                 Key=s3_key,
-                Body=html_content.encode('utf-8'),
-                ContentType='text/html',
+                Body=html_content.encode("utf-8"),
+                ContentType="text/html",
                 Metadata={
-                    'wiki_id': wiki_id,
-                    'updated_at': datetime.utcnow().isoformat() + 'Z'
-                }
+                    "wiki_id": wiki_id,
+                    "updated_at": datetime.utcnow().isoformat() + "Z",
+                },
             )
 
-            etag = response.get('ETag', '').strip('"')
+            etag = response.get("ETag", "").strip('"')
             print(f"[S3SyncManager] Uploaded wiki HTML for {wiki_id}, ETag: {etag}")
             return etag
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
@@ -557,26 +573,24 @@ class S3SyncManager:
         s3_key = self._get_wiki_html_key(wiki_id)
 
         try:
-            response = self._client.get_object(
-                Bucket=self.bucket,
-                Key=s3_key
+            response = self._client.get_object(Bucket=self.bucket, Key=s3_key)
+
+            html_content = response["Body"].read().decode("utf-8")
+            etag = response.get("ETag", "").strip('"')
+
+            print(
+                f"[S3SyncManager] Downloaded wiki HTML for {wiki_id}, size: {len(html_content)} bytes"
             )
-
-            html_content = response['Body'].read().decode('utf-8')
-            etag = response.get('ETag', '').strip('"')
-
-            print(f"[S3SyncManager] Downloaded wiki HTML for {wiki_id}, size: {len(html_content)} bytes")
-            return {
-                "html_content": html_content,
-                "etag": etag
-            }
+            return {"html_content": html_content, "etag": etag}
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
-            if e.response.get('Error', {}).get('Code') == 'NoSuchKey':
+            if e.response.get("Error", {}).get("Code") == "NoSuchKey":
                 print(f"[S3SyncManager] No wiki HTML found for {wiki_id}")
                 return None
             self._handle_client_error(e, f"download wiki HTML for {wiki_id}")
@@ -593,17 +607,291 @@ class S3SyncManager:
         s3_key = self._get_wiki_html_key(wiki_id)
 
         try:
-            self._client.head_object(
-                Bucket=self.bucket,
-                Key=s3_key
-            )
+            self._client.head_object(Bucket=self.bucket, Key=s3_key)
             return True
 
         except EndpointConnectionError:
-            raise NetworkError("Unable to connect to S3. Check your network connection.")
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
         except NoCredentialsError:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
-            if e.response.get('Error', {}).get('Code') == '404':
+            if e.response.get("Error", {}).get("Code") == "404":
                 return False
             self._handle_client_error(e, f"check wiki HTML existence {wiki_id}")
+
+    # =========================================================================
+    # Version History Methods
+    # =========================================================================
+
+    def get_tiddler_versions(
+        self, wiki_id: str, title_hash: str, limit: int = 50
+    ) -> list[dict]:
+        """Get version history for a specific tiddler from S3.
+
+        Returns metadata for all versions without downloading content.
+
+        Args:
+            wiki_id: Wiki identifier
+            title_hash: SHA256 hash of tiddler title
+            limit: Maximum number of versions to return (default: 50)
+
+        Returns:
+            list of version metadata dicts:
+            [{
+                'version_id': str,
+                'etag': str,
+                'last_modified': str,  # ISO format
+                'size': int,
+                'is_delete_marker': bool,
+                'is_latest': bool,
+                'modified': str  # TiddlyWiki timestamp from metadata if available
+            }]
+
+        Raises:
+            NetworkError: If connection to S3 fails
+            AuthenticationError: If AWS credentials are invalid
+            S3SyncError: For other S3 errors
+        """
+        s3_key = self._get_tiddler_key(wiki_id, title_hash)
+        versions = []
+
+        try:
+            # Use paginator to handle large version lists
+            paginator = self._client.get_paginator("list_object_versions")
+            page_iterator = paginator.paginate(
+                Bucket=self.bucket, Prefix=s3_key, PaginationConfig={"MaxItems": limit}
+            )
+
+            for page in page_iterator:
+                # Process regular versions
+                for version in page.get("Versions", []):
+                    # Filter to exact key match (Prefix can match substrings)
+                    if version["Key"] != s3_key:
+                        continue
+
+                    version_data = {
+                        "version_id": version["VersionId"],
+                        "etag": version["ETag"].strip('"'),
+                        "last_modified": version["LastModified"].isoformat(),
+                        "size": version["Size"],
+                        "is_delete_marker": False,
+                        "is_latest": version.get("IsLatest", False),
+                    }
+
+                    # Try to get TiddlyWiki modified timestamp from metadata
+                    # Note: metadata is not available in list_object_versions
+                    # Would need separate HEAD request per version, which is expensive
+                    # So we'll leave it as optional enhancement
+
+                    versions.append(version_data)
+
+                # Process delete markers
+                for marker in page.get("DeleteMarkers", []):
+                    # Filter to exact key match
+                    if marker["Key"] != s3_key:
+                        continue
+
+                    versions.append(
+                        {
+                            "version_id": marker["VersionId"],
+                            "etag": "",
+                            "last_modified": marker["LastModified"].isoformat(),
+                            "size": 0,
+                            "is_delete_marker": True,
+                            "is_latest": marker.get("IsLatest", False),
+                        }
+                    )
+
+            # Sort by last_modified descending (newest first)
+            versions.sort(key=lambda v: v["last_modified"], reverse=True)
+
+            # Limit results
+            return versions[:limit]
+
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            error_code = e.response.get("Error", {}).get("Code")
+            if error_code == "NoSuchKey":
+                # No versions exist for this tiddler
+                return []
+            self._handle_client_error(e, f"list versions for {title_hash}")
+
+    def download_tiddler_version(
+        self, wiki_id: str, title_hash: str, version_id: str
+    ) -> Optional[dict]:
+        """Download a specific version of a tiddler from S3.
+
+        Args:
+            wiki_id: Wiki identifier
+            title_hash: SHA256 hash of tiddler title
+            version_id: S3 VersionId to retrieve
+
+        Returns:
+            dict with tiddler data:
+            {
+                'tiddler_data': dict,      # Parsed tiddler JSON
+                'tiddler_json': str,       # Raw tiddler JSON string
+                'etag': str,
+                'version_id': str,
+                'last_modified': str,       # ISO format
+                'is_latest': bool
+            }
+            Returns None if version doesn't exist or is a delete marker
+
+        Raises:
+            NetworkError: If connection to S3 fails
+            AuthenticationError: If AWS credentials are invalid
+            S3SyncError: For other S3 errors
+        """
+        s3_key = self._get_tiddler_key(wiki_id, title_hash)
+
+        try:
+            # Download specific version
+            response = self._client.get_object(
+                Bucket=self.bucket, Key=s3_key, VersionId=version_id
+            )
+
+            # Check if this is a delete marker (shouldn't happen with get_object)
+            if response.get("DeleteMarker"):
+                print(f"[S3SyncManager] Version {version_id} is a delete marker")
+                return None
+
+            # Read and parse tiddler JSON
+            tiddler_json = response["Body"].read().decode("utf-8")
+            tiddler_data = json.loads(tiddler_json)
+
+            # Check if this is the latest version
+            # We can determine this by comparing VersionId with latest
+            is_latest = False
+            try:
+                head_response = self._client.head_object(Bucket=self.bucket, Key=s3_key)
+                is_latest = head_response.get("VersionId") == version_id
+            except ClientError:
+                pass  # If HEAD fails, we just don't know if it's latest
+
+            return {
+                "tiddler_data": tiddler_data,
+                "tiddler_json": tiddler_json,
+                "etag": response.get("ETag", "").strip('"'),
+                "version_id": version_id,
+                "last_modified": response["LastModified"].isoformat(),
+                "is_latest": is_latest,
+            }
+
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            error_code = e.response.get("Error", {}).get("Code")
+            if error_code == "NoSuchVersion":
+                print(f"[S3SyncManager] Version not found: {version_id}")
+                return None
+            if error_code == "NoSuchKey":
+                print(f"[S3SyncManager] Tiddler not found: {title_hash}")
+                return None
+            self._handle_client_error(
+                e, f"download version {version_id} of {title_hash}: {str(e)}"
+            )
+
+    def compare_tiddler_versions(
+        self, wiki_id: str, title_hash: str, version_id_old: str, version_id_new: str
+    ) -> Optional[dict]:
+        """Compare two versions of a tiddler.
+
+        Args:
+            wiki_id: Wiki identifier
+            title_hash: SHA256 hash of tiddler title
+            version_id_old: VersionId of older version
+            version_id_new: VersionId of newer version
+
+        Returns:
+            dict with comparison results:
+            {
+                'old': {
+                    'tiddler_data': dict,
+                    'version_id': str,
+                    'modified': str,  # TiddlyWiki timestamp if available
+                    'last_modified': str  # S3 timestamp
+                },
+                'new': {
+                    'tiddler_data': dict,
+                    'version_id': str,
+                    'modified': str,
+                    'last_modified': str
+                },
+                'text_changed': bool,
+                'tags_changed': bool,
+                'fields_changed': list[str]  # List of field names that changed
+            }
+            Returns None if either version doesn't exist
+
+        Raises:
+            NetworkError: If connection to S3 fails
+            AuthenticationError: If AWS credentials are invalid
+            S3SyncError: For other S3 errors
+        """
+        # Download both versions
+        old_version = self.download_tiddler_version(wiki_id, title_hash, version_id_old)
+        new_version = self.download_tiddler_version(wiki_id, title_hash, version_id_new)
+
+        if not old_version or not new_version:
+            print(f"[S3SyncManager] Cannot compare - one or both versions not found")
+            return None
+
+        old_data = old_version["tiddler_data"]
+        new_data = new_version["tiddler_data"]
+
+        # Compare text field
+        text_changed = old_data.get("text", "") != new_data.get("text", "")
+
+        # Compare tags
+        old_tags = set(
+            old_data.get("tags", []) if isinstance(old_data.get("tags"), list) else []
+        )
+        new_tags = set(
+            new_data.get("tags", []) if isinstance(new_data.get("tags"), list) else []
+        )
+        tags_changed = old_tags != new_tags
+
+        # Find all fields that changed
+        fields_changed = []
+        all_fields = set(old_data.keys()) | set(new_data.keys())
+
+        for field in all_fields:
+            # Skip fields we've already compared
+            if field in ["text", "tags"]:
+                continue
+
+            old_value = old_data.get(field)
+            new_value = new_data.get(field)
+
+            if old_value != new_value:
+                fields_changed.append(field)
+
+        return {
+            "old": {
+                "tiddler_data": old_data,
+                "version_id": version_id_old,
+                "modified": old_data.get("modified", ""),
+                "last_modified": old_version["last_modified"],
+            },
+            "new": {
+                "tiddler_data": new_data,
+                "version_id": version_id_new,
+                "modified": new_data.get("modified", ""),
+                "last_modified": new_version["last_modified"],
+            },
+            "text_changed": text_changed,
+            "tags_changed": tags_changed,
+            "fields_changed": fields_changed,
+        }
