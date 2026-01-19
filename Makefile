@@ -10,12 +10,12 @@ clean:
 	rm -rf src/app/index.html
 
 # Clean bin directory and build APK
-build-apk: clean build-tw  build-react
+build-apk: clean-all build-tw  build-react
 	rm -rf bin/*
 	@echo "Building APK..."
 	./remote-build
 
-build-mac: clean build-tw build-react
+build-mac: clean-all build-tw build-react
 	rm -rf build/*
 	rm -rf dist/*
 	@echo "Building for macOS..."

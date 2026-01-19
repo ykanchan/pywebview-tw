@@ -10,6 +10,7 @@ from typing import Optional
 
 # Load .env file for local development
 from dotenv import load_dotenv
+
 load_dotenv()
 
 from api.wiki_manager import WikiManager
@@ -135,7 +136,9 @@ class WikiWindowAPI:
                     print(f"[WikiWindowAPI] HTML uploaded to S3 successfully")
                 except Exception as s3_error:
                     # Log but don't fail the save if S3 upload fails
-                    print(f"[WikiWindowAPI] S3 HTML upload failed (non-fatal): {s3_error}")
+                    print(
+                        f"[WikiWindowAPI] S3 HTML upload failed (non-fatal): {s3_error}"
+                    )
 
             print(f"[WikiWindowAPI] Save successful")
             return "Save successful"
@@ -429,6 +432,7 @@ class WikiWindowAPI:
         except Exception as e:
             print(f"[WikiWindowAPI] Error getting version history for {title}: {e}")
             import traceback
+
             traceback.print_exc()
             return {"error": str(e)}
 
@@ -465,15 +469,18 @@ class WikiWindowAPI:
                 return {"error": f"Version not found: {version_id}"}
 
             return {
-                "tiddler": result['tiddler_data'],
-                "version_id": result['version_id'],
-                "last_modified": result['last_modified'],
-                "is_latest": result['is_latest']
+                "tiddler": result["tiddler_data"],
+                "version_id": result["version_id"],
+                "last_modified": result["last_modified"],
+                "is_latest": result["is_latest"],
             }
 
         except Exception as e:
-            print(f"[WikiWindowAPI] Error getting version {version_id} for {title}: {e}")
+            print(
+                f"[WikiWindowAPI] Error getting version {version_id} for {title}: {e}"
+            )
             import traceback
+
             traceback.print_exc()
             return {"error": str(e)}
 
@@ -518,9 +525,9 @@ class WikiWindowAPI:
         except Exception as e:
             print(f"[WikiWindowAPI] Error comparing versions for {title}: {e}")
             import traceback
+
             traceback.print_exc()
             return {"error": str(e)}
-
 
 
 class MultiWikiApp:

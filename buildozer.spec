@@ -37,7 +37,7 @@ version = 0.1
 
 # (list) Application requirements
 # comma separated e.g. requirements = sqlite3,kivy
-requirements = python3,kivy,pywebview,proxy_tools,bottle,typing_extensions,pyopenssl,cryptography,cffi,boto3,botocore,s3transfer,python-dateutil,urllib3,jmespath
+requirements = python3,kivy,pywebview,proxy_tools,bottle,typing_extensions,pyopenssl,cryptography,cffi,boto3,botocore,s3transfer,python-dateutil,urllib3,jmespath,python-dotenv
 
 # (str) Custom source folders for requirements
 # Sets custom source for any requirements with recipes
