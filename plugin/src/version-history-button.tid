@@ -2,7 +2,6 @@ title: $:/plugins/ykanchan/TWikiAppPlugin/ui/ViewTemplate/version-history
 tags: $:/tags/ViewToolbar
 caption: {{$:/core/images/timestamp-on}} {{$:/plugins/ykanchan/TWikiAppPlugin/language/Buttons/VersionHistory/Caption}}
 description: {{$:/plugins/ykanchan/TWikiAppPlugin/language/Buttons/VersionHistory/Hint}}
-list-before: $:/core/ui/Buttons/edit
 
 \whitespace trim
 <$button
