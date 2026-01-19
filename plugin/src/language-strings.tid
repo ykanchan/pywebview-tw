@@ -3,3 +3,5 @@ type: application/x-tiddler-dictionary
 
 Buttons/DownloadWiki/Caption: download wiki
 Buttons/DownloadWiki/Hint: Download this wiki as a standalone HTML file
+Buttons/VersionHistory/Caption: version history
+Buttons/VersionHistory/Hint: View version history for this tiddler

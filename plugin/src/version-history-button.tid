@@ -1,0 +1,23 @@
+title: $:/plugins/ykanchan/TWikiAppPlugin/ui/ViewTemplate/version-history
+tags: $:/tags/ViewToolbar
+caption: {{$:/core/images/timestamp-on}} {{$:/plugins/ykanchan/TWikiAppPlugin/language/Buttons/VersionHistory/Caption}}
+description: {{$:/plugins/ykanchan/TWikiAppPlugin/language/Buttons/VersionHistory/Hint}}
+list-before: $:/core/ui/Buttons/edit
+
+\whitespace trim
+<$button
+	tooltip={{$:/plugins/ykanchan/TWikiAppPlugin/language/Buttons/VersionHistory/Hint}}
+	aria-label={{$:/plugins/ykanchan/TWikiAppPlugin/language/Buttons/VersionHistory/Hint}}
+	class=<<tv-config-toolbar-class>>>
+	<$action-sendmessage
+		$message="tm-show-version-history"
+		$param=<<currentTiddler>>/>
+	<%if [<tv-config-toolbar-icons>match[yes]] %>
+		{{$:/core/images/timestamp-on}}
+	<%endif%>
+	<%if [<tv-config-toolbar-text>match[yes]] %>
+		<span class="tc-btn-text">
+			<$text text={{$:/plugins/ykanchan/TWikiAppPlugin/language/Buttons/VersionHistory/Caption}}/>
+		</span>
+	<%endif%>
+</$button>

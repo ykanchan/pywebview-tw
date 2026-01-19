@@ -1,0 +1,347 @@
+title: $:/plugins/ykanchan/TWikiAppPlugin/version-history-styles
+tags: $:/tags/Stylesheet
+
+/* Modal overlay */
+.version-history-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, 0.5);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 9999;
+    animation: fadeIn 0.2s ease-in;
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+/* Modal container */
+.version-history-modal {
+    background: white;
+    border-radius: 8px;
+    max-width: 600px;
+    width: 90%;
+    max-height: 80vh;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+    animation: slideUp 0.3s ease-out;
+}
+
+@keyframes slideUp {
+    from {
+        transform: translateY(20px);
+        opacity: 0;
+    }
+    to {
+        transform: translateY(0);
+        opacity: 1;
+    }
+}
+
+/* Modal header */
+.version-history-header {
+    padding: 16px 20px;
+    border-bottom: 1px solid #e0e0e0;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.version-history-header h3 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: #333;
+}
+
+.version-history-close {
+    background: none;
+    border: none;
+    font-size: 28px;
+    line-height: 1;
+    color: #666;
+    cursor: pointer;
+    padding: 0;
+    width: 32px;
+    height: 32px;
+    border-radius: 4px;
+    transition: background-color 0.2s;
+}
+
+.version-history-close:hover {
+    background-color: #f0f0f0;
+}
+
+/* Info message */
+.version-history-info {
+    padding: 12px 20px;
+    background-color: #fff3cd;
+    border-bottom: 1px solid #ffeaa7;
+    color: #856404;
+    font-size: 14px;
+}
+
+/* Content area */
+.version-history-content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 20px;
+}
+
+/* Loading state */
+.version-history-loading {
+    text-align: center;
+    padding: 40px 20px;
+}
+
+.spinner {
+    border: 3px solid #f3f3f3;
+    border-top: 3px solid #3498db;
+    border-radius: 50%;
+    width: 40px;
+    height: 40px;
+    animation: spin 1s linear infinite;
+    margin: 0 auto 16px;
+}
+
+@keyframes spin {
+    0% { transform: rotate(0deg); }
+    100% { transform: rotate(360deg); }
+}
+
+/* Version list */
+.version-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+}
+
+/* Version item */
+.version-item {
+    padding: 16px;
+    border-bottom: 1px solid #eee;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    transition: background-color 0.2s;
+}
+
+.version-item:last-child {
+    border-bottom: none;
+}
+
+.version-item:hover {
+    background-color: #f8f9fa;
+}
+
+.version-info {
+    flex: 1;
+}
+
+.version-time {
+    margin-bottom: 4px;
+}
+
+.version-time strong {
+    font-size: 14px;
+    color: #333;
+}
+
+.version-relative-time {
+    margin-left: 8px;
+    font-size: 13px;
+    color: #666;
+}
+
+.version-meta {
+    font-size: 13px;
+    color: #888;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.version-size {
+    margin-right: 8px;
+}
+
+/* Current version badge */
+.version-badge-current {
+    background: #4CAF50;
+    color: white;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+/* Version actions */
+.version-actions {
+    display: flex;
+    gap: 8px;
+}
+
+.version-btn {
+    padding: 6px 12px;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    background: white;
+    color: #333;
+    cursor: pointer;
+    font-size: 13px;
+    transition: all 0.2s;
+}
+
+.version-btn:hover {
+    background-color: #f0f0f0;
+    border-color: #ccc;
+}
+
+.version-restore-btn {
+    background-color: #3498db;
+    color: white;
+    border-color: #3498db;
+}
+
+.version-restore-btn:hover {
+    background-color: #2980b9;
+    border-color: #2980b9;
+}
+
+/* Version preview */
+.version-preview {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+}
+
+.version-preview-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+}
+
+.version-back-btn {
+    background: none;
+    border: none;
+    color: #3498db;
+    cursor: pointer;
+    font-size: 14px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    transition: background-color 0.2s;
+}
+
+.version-back-btn:hover {
+    background-color: #f0f0f0;
+}
+
+.version-preview-content {
+    flex: 1;
+    overflow-y: auto;
+}
+
+.version-preview-content h4 {
+    margin: 0 0 12px 0;
+    font-size: 14px;
+    color: #666;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.version-text {
+    background-color: #f8f9fa;
+    border: 1px solid #dee2e6;
+    border-radius: 4px;
+    padding: 12px;
+    font-family: monospace;
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    max-height: 400px;
+    overflow-y: auto;
+}
+
+/* Error state */
+.version-history-error {
+    text-align: center;
+    padding: 40px 20px;
+}
+
+.error-icon {
+    font-size: 48px;
+    margin-bottom: 16px;
+}
+
+.version-history-error p:last-of-type {
+    color: #d32f2f;
+    margin-bottom: 20px;
+}
+
+/* Success state */
+.version-history-success {
+    text-align: center;
+    padding: 40px 20px;
+}
+
+.success-icon {
+    font-size: 48px;
+    color: #4CAF50;
+    margin-bottom: 16px;
+}
+
+/* Empty state */
+.version-history-empty {
+    text-align: center;
+    padding: 40px 20px;
+    color: #666;
+}
+
+/* Close button in error */
+.version-close-btn {
+    background-color: #666;
+    color: white;
+    border-color: #666;
+}
+
+.version-close-btn:hover {
+    background-color: #555;
+    border-color: #555;
+}
+
+/* Mobile responsive */
+@media (max-width: 600px) {
+    .version-history-modal {
+        width: 95%;
+        max-height: 90vh;
+    }
+
+    .version-item {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 12px;
+    }
+
+    .version-actions {
+        width: 100%;
+    }
+
+    .version-btn {
+        flex: 1;
+    }
+
+    .version-preview-header {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 12px;
+    }
+}

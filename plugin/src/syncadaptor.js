@@ -388,4 +388,14 @@ PyWebViewSyncAdaptor.prototype.restoreTiddlerFromVersion = function (title, vers
 
 if ($tw.browser) {
     exports.adaptorClass = PyWebViewSyncAdaptor;
+
+    // Listen for version history message
+    $tw.rootWidget.addEventListener("tm-show-version-history", function(event) {
+        var tiddlerTitle = event.param || event.tiddlerTitle;
+        if (tiddlerTitle) {
+            var versionHistory = require("$:/plugins/ykanchan/TWikiAppPlugin/version-history-modal.js");
+            versionHistory.showVersionHistory(tiddlerTitle);
+        }
+        return false;
+    });
 }
