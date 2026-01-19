@@ -484,3 +484,126 @@ class S3SyncManager:
             raise AuthenticationError("No AWS credentials provided")
         except ClientError as e:
             self._handle_client_error(e, f"delete wiki {wiki_id}")
+
+    # =========================================================================
+    # Wiki HTML File Operations
+    # =========================================================================
+
+    def _get_wiki_html_key(self, wiki_id: str) -> str:
+        """Get S3 key for a wiki HTML file.
+
+        Args:
+            wiki_id: Wiki identifier
+
+        Returns:
+            S3 object key for the HTML file
+        """
+        return f"wikis/{wiki_id}/wiki.html"
+
+    def upload_wiki_html(self, wiki_id: str, html_content: str) -> str:
+        """Upload wiki HTML file to S3.
+
+        Args:
+            wiki_id: Wiki identifier
+            html_content: Full HTML content of the wiki
+
+        Returns:
+            ETag of the uploaded object
+
+        Raises:
+            NetworkError: If network is unavailable
+            AuthenticationError: If credentials are invalid
+            S3SyncError: For other S3 errors
+        """
+        s3_key = self._get_wiki_html_key(wiki_id)
+
+        try:
+            response = self._client.put_object(
+                Bucket=self.bucket,
+                Key=s3_key,
+                Body=html_content.encode('utf-8'),
+                ContentType='text/html',
+                Metadata={
+                    'wiki_id': wiki_id,
+                    'updated_at': datetime.utcnow().isoformat() + 'Z'
+                }
+            )
+
+            etag = response.get('ETag', '').strip('"')
+            print(f"[S3SyncManager] Uploaded wiki HTML for {wiki_id}, ETag: {etag}")
+            return etag
+
+        except EndpointConnectionError:
+            raise NetworkError("Unable to connect to S3. Check your network connection.")
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            self._handle_client_error(e, f"upload wiki HTML for {wiki_id}")
+
+    def download_wiki_html(self, wiki_id: str) -> Optional[dict]:
+        """Download wiki HTML file from S3.
+
+        Args:
+            wiki_id: Wiki identifier
+
+        Returns:
+            dict with html_content and etag, or None if not found
+
+        Raises:
+            NetworkError: If network is unavailable
+            AuthenticationError: If credentials are invalid
+            S3SyncError: For other S3 errors
+        """
+        s3_key = self._get_wiki_html_key(wiki_id)
+
+        try:
+            response = self._client.get_object(
+                Bucket=self.bucket,
+                Key=s3_key
+            )
+
+            html_content = response['Body'].read().decode('utf-8')
+            etag = response.get('ETag', '').strip('"')
+
+            print(f"[S3SyncManager] Downloaded wiki HTML for {wiki_id}, size: {len(html_content)} bytes")
+            return {
+                "html_content": html_content,
+                "etag": etag
+            }
+
+        except EndpointConnectionError:
+            raise NetworkError("Unable to connect to S3. Check your network connection.")
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            if e.response.get('Error', {}).get('Code') == 'NoSuchKey':
+                print(f"[S3SyncManager] No wiki HTML found for {wiki_id}")
+                return None
+            self._handle_client_error(e, f"download wiki HTML for {wiki_id}")
+
+    def wiki_html_exists(self, wiki_id: str) -> bool:
+        """Check if a wiki HTML file exists in S3.
+
+        Args:
+            wiki_id: Wiki identifier
+
+        Returns:
+            True if HTML file exists in S3
+        """
+        s3_key = self._get_wiki_html_key(wiki_id)
+
+        try:
+            self._client.head_object(
+                Bucket=self.bucket,
+                Key=s3_key
+            )
+            return True
+
+        except EndpointConnectionError:
+            raise NetworkError("Unable to connect to S3. Check your network connection.")
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            if e.response.get('Error', {}).get('Code') == '404':
+                return False
+            self._handle_client_error(e, f"check wiki HTML existence {wiki_id}")

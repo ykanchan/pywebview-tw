@@ -33,6 +33,7 @@ class WindowManager:
             window: The webview window instance
             js_api: The API object with access to _tiddler_store
         """
+
         def do_injection():
             # Small delay to ensure the page DOM is fully ready
             time.sleep(0.5)
@@ -43,7 +44,9 @@ class WindowManager:
                 # Get tiddlers from SQLite
                 if js_api and hasattr(js_api, "_tiddler_store"):
                     tiddlers = js_api._tiddler_store.get_all_tiddlers_as_list()
-                    print(f"[WindowManager] Retrieved {len(tiddlers)} tiddlers from SQLite")
+                    print(
+                        f"[WindowManager] Retrieved {len(tiddlers)} tiddlers from SQLite"
+                    )
 
                     # Convert tiddlers list to JSON string
                     tiddlers_json = json.dumps(tiddlers, ensure_ascii=False)
@@ -112,6 +115,7 @@ class WindowManager:
             except Exception as e:
                 print(f"[WindowManager] Error during tiddler injection: {e}")
                 import traceback
+
                 traceback.print_exc()
                 # Try to boot anyway with double-boot check
                 try:
@@ -188,6 +192,10 @@ class WindowManager:
         def on_loaded():
             print(f"[WindowManager] Wiki window loaded: {wiki_name}")
             self._inject_tiddlers_and_boot(window, js_api)
+            # Set window reference on the API so it can push updates to TiddlyWiki
+            if js_api and hasattr(js_api, "set_window"):
+                js_api.set_window(window)
+                print(f"[WindowManager] Window reference passed to WikiWindowAPI")
 
         window.events.loaded += on_loaded
 

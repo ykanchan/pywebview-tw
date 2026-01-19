@@ -14,6 +14,11 @@ Select the appropriate saver module and set it up
 */
 var PyWebViewSaver = function (wiki) {
     this.wiki = wiki;
+    // Set the save template to use our custom empty-external-js saver
+    wiki.addTiddler({
+        title: "$:/config/SaveWikiButton/Template",
+        text: "$:/plugins/ykanchan/TWikiAppPlugin/save/empty-external-js"
+    });
 };
 
 

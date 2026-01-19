@@ -461,14 +461,15 @@ class WikiManager:
             "etag": etag
         }
 
-    def create_wiki_from_s3(self, wiki_id: str) -> dict:
+    def create_wiki_from_s3(self, wiki_id: str, s3_manager: "S3SyncManager" = None) -> dict:
         """Create a local wiki HTML file for a wiki synced from S3.
 
         This is called after sync_registry_from_s3 identifies new wikis.
-        Creates the HTML file from template so tiddlers can be synced.
+        Downloads the HTML file from S3 if available, otherwise falls back to template.
 
         Args:
             wiki_id: UUID of the wiki
+            s3_manager: Optional S3SyncManager to download HTML from S3
 
         Returns:
             dict with wiki metadata
@@ -481,13 +482,31 @@ class WikiManager:
 
                 # Create HTML file if it doesn't exist
                 if not wiki_path.exists():
-                    base_template = self._get_base_template()
-                    if base_template.exists():
-                        shutil.copy(base_template, wiki_path)
-                        wiki["file_size"] = self._get_file_size(wiki_path)
-                        wiki.pop("synced_from_s3", None)  # Remove the marker
-                        self._save_metadata(metadata)
-                        print(f"[WikiManager] Created HTML file for S3 wiki: {wiki_id}")
+                    html_downloaded = False
+
+                    # Try to download HTML from S3 first
+                    if s3_manager:
+                        try:
+                            print(f"[WikiManager] Attempting to download HTML from S3 for wiki: {wiki_id}")
+                            result = s3_manager.download_wiki_html(wiki_id)
+                            if result and result.get("html_content"):
+                                with open(wiki_path, "w", encoding="utf-8") as f:
+                                    f.write(result["html_content"])
+                                html_downloaded = True
+                                print(f"[WikiManager] Downloaded HTML from S3 for wiki: {wiki_id}")
+                        except Exception as e:
+                            print(f"[WikiManager] Failed to download HTML from S3: {e}")
+
+                    # Fall back to template if S3 download failed
+                    if not html_downloaded:
+                        base_template = self._get_base_template()
+                        if base_template.exists():
+                            shutil.copy(base_template, wiki_path)
+                            print(f"[WikiManager] Created HTML from template for S3 wiki: {wiki_id}")
+
+                    wiki["file_size"] = self._get_file_size(wiki_path)
+                    wiki.pop("synced_from_s3", None)  # Remove the marker
+                    self._save_metadata(metadata)
 
                 return wiki
 

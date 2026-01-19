@@ -8,6 +8,9 @@ server=$user@$host
 # delete local and remote apk builds
 rm bin/*
 ssh $server rm $folder/bin/*
+ssh $server rm -rf $folder/src/app/assets/*
+ssh $server rm -rf $folder/src/app/data/*
+ssh $server rm -rf $folder/src/app/index.html
 
 # sync files
 rsync -avP . $server:~/$folder --exclude=".*" --exclude="build" --exclude="plans" --exclude="dist" --exclude="__pycache__" --exclude=".idea" --exclude="*.pyc" --exclude="remote-build" --exclude="Makefile" --exclude="plugin"  

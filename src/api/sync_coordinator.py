@@ -60,10 +60,6 @@ class SyncCoordinator:
         self._last_sync: Optional[str] = None
         self._sync_in_progress = False
 
-        # Push queue (thread-safe)
-        self._push_queue: list[dict] = []
-        self._push_queue_lock = threading.Lock()
-
         print(f"[SyncCoordinator] Initialized for wiki {wiki_id}")
 
     def start(self):
@@ -102,7 +98,11 @@ class SyncCoordinator:
         print(f"[SyncCoordinator] Stopped sync for wiki {self.wiki_id}")
 
     def _sync_loop(self):
-        """Main sync loop running in background thread."""
+        """Main sync loop running in background thread.
+
+        Only polls S3 for remote changes. Local changes are pushed immediately
+        via queue_push() when they occur.
+        """
         print(f"[SyncCoordinator] Sync loop started for wiki {self.wiki_id}")
         while self._running:
             try:
@@ -111,20 +111,17 @@ class SyncCoordinator:
                 self._check_connectivity()
 
                 if self._online:
-                    print(f"[SyncCoordinator] Online - processing queues")
+                    print(f"[SyncCoordinator] Online - processing queues and polling S3")
                     # Process offline queue first (from previous session)
                     self._process_offline_queue()
 
-                    # Process push queue (current session changes)
-                    self._process_push_queue()
-
-                    # Poll for remote changes
+                    # Poll for remote changes (this is the only scheduled operation)
                     self._poll_for_changes()
                 else:
                     print(f"[SyncCoordinator] Offline - skipping sync")
 
                 # Wait for next poll interval or stop signal
-                print(f"[SyncCoordinator] Waiting {self.poll_interval}s for next sync...")
+                print(f"[SyncCoordinator] Waiting {self.poll_interval}s for next poll...")
                 self._stop_event.wait(timeout=self.poll_interval)
 
             except Exception as e:
@@ -164,67 +161,54 @@ class SyncCoordinator:
     # =========================================================================
 
     def queue_push(self, title: str, operation: str, tiddler_data: Optional[str] = None):
-        """Queue a tiddler change for S3 push.
+        """Queue a tiddler change for immediate S3 push.
 
         Called by TiddlerStore callbacks when a tiddler is modified.
+        Pushes immediately if online, otherwise queues for later.
 
         Args:
             title: Tiddler title
             operation: 'put' or 'delete'
             tiddler_data: Tiddler JSON data (for 'put' operations)
         """
-        with self._push_queue_lock:
-            # Remove any existing entry for this title (latest wins)
-            self._push_queue = [
-                item for item in self._push_queue if item['title'] != title
-            ]
-            self._push_queue.append({
-                'title': title,
-                'operation': operation,
-                'tiddler_data': tiddler_data,
-                'queued_at': datetime.utcnow().isoformat() + 'Z'
-            })
+        item = {
+            'title': title,
+            'operation': operation,
+            'tiddler_data': tiddler_data,
+            'queued_at': datetime.utcnow().isoformat() + 'Z'
+        }
 
-        print(f"[SyncCoordinator] Queued {operation} for: {title}")
+        print(f"[SyncCoordinator] Client change detected: {operation} for: {title}")
 
-    def _process_push_queue(self):
-        """Process pending push operations."""
-        with self._push_queue_lock:
-            if not self._push_queue:
-                return
-            # Take all items and clear queue
-            items = self._push_queue.copy()
-            self._push_queue.clear()
-            print(f"[SyncCoordinator] Processing {len(items)} push queue items")
-
-        for item in items:
-            print(f"[SyncCoordinator] Processing: {item['operation']} {item['title']}")
+        # Try to push immediately if online
+        if self._online:
             try:
                 self._push_single(item)
+                print(f"[SyncCoordinator] Immediately pushed to S3: {title}")
+                return
             except NetworkError:
-                # Put back in offline queue
-                self.tiddler_store.add_to_offline_queue(
-                    item['title'],
-                    item['operation'],
-                    item['tiddler_data']
-                )
+                print(f"[SyncCoordinator] Push failed (offline), adding to offline queue")
+                self.tiddler_store.add_to_offline_queue(title, operation, tiddler_data)
                 self._online = False
                 self._notify_status_change()
-                break  # Stop processing, we're offline
+                return
             except (AuthenticationError, ConfigurationError) as e:
-                self._handle_error('push', str(e), alert=True)
-                break
+                print(f"[SyncCoordinator] Push failed (auth/config): {e}")
+                self._handle_error('immediate_push', str(e), alert=True)
+                return
             except S3SyncError as e:
-                print(f"[SyncCoordinator] Push error for {item['title']}: {e}")
-                # Queue for retry
-                self.tiddler_store.add_to_offline_queue(
-                    item['title'],
-                    item['operation'],
-                    item['tiddler_data']
-                )
+                print(f"[SyncCoordinator] Push failed (S3 error): {e}, adding to offline queue")
+                self.tiddler_store.add_to_offline_queue(title, operation, tiddler_data)
+                return
+        else:
+            # Offline - add to persistent queue
+            print(f"[SyncCoordinator] Offline - adding to offline queue: {title}")
+            self.tiddler_store.add_to_offline_queue(title, operation, tiddler_data)
 
     def _push_single(self, item: dict):
         """Push a single tiddler to S3.
+
+        Uses last-write-wins: local version always overwrites remote.
 
         Args:
             item: Queue item dict with title, operation, tiddler_data
@@ -234,30 +218,7 @@ class SyncCoordinator:
         tiddler_data = item['tiddler_data']
 
         if operation == 'put':
-            # Check for conflict before pushing
-            title_hash = self.s3_manager.title_to_hash(title)
-            cached = self.tiddler_store.get_etag_cache(title)
-
-            # Get current remote ETag
-            remote_etag = self.s3_manager.get_object_etag(self.wiki_id, title_hash)
-
-            if remote_etag and cached and cached.get('remote_etag') != remote_etag:
-                # Remote changed since last sync - potential conflict
-                remote_data = self.s3_manager.download_tiddler(self.wiki_id, title_hash)
-                if remote_data:
-                    local_data = json.loads(tiddler_data)
-                    if self._detect_conflict(title, local_data, remote_data['tiddler_data']):
-                        # Store conflict and skip push
-                        self.tiddler_store.store_conflict(
-                            title, local_data, remote_data['tiddler_data']
-                        )
-                        self.tiddler_store.update_etag_cache(
-                            title, remote_etag=remote_etag, sync_status='conflict'
-                        )
-                        print(f"[SyncCoordinator] Conflict detected for: {title}")
-                        return
-
-            # Upload to S3
+            # Last-write-wins: just upload local version to S3
             new_etag = self.s3_manager.upload_tiddler(
                 self.wiki_id, title, tiddler_data
             )
@@ -329,6 +290,8 @@ class SyncCoordinator:
     ):
         """Apply remote changes to SQLite.
 
+        Uses last-write-wins: remote version always overwrites local.
+
         Args:
             to_download: List of title_hashes to download
             to_delete_local: List of titles to delete locally
@@ -343,23 +306,7 @@ class SyncCoordinator:
                     title = tiddler_data.get('title')
 
                     if title:
-                        # Check for local conflict
-                        local_tiddler = self.tiddler_store.get_tiddler(title)
-                        if local_tiddler:
-                            local_data = json.loads(local_tiddler)
-                            if self._detect_conflict(title, local_data, tiddler_data):
-                                self.tiddler_store.store_conflict(
-                                    title, local_data, tiddler_data
-                                )
-                                self.tiddler_store.update_etag_cache(
-                                    title,
-                                    remote_etag=remote_etags[title_hash],
-                                    sync_status='conflict'
-                                )
-                                print(f"[SyncCoordinator] Pull conflict for: {title}")
-                                continue
-
-                        # No conflict - update SQLite (source='s3' prevents callback)
+                        # Last-write-wins: remote overwrites local
                         self.tiddler_store.put_tiddler(
                             title, result['tiddler_json'], source='s3'
                         )
@@ -378,53 +325,6 @@ class SyncCoordinator:
             self.tiddler_store.delete_tiddler(title, source='s3')
             self.tiddler_store.delete_etag_cache(title)
             print(f"[SyncCoordinator] Deleted locally (removed from S3): {title}")
-
-    # =========================================================================
-    # Conflict Detection
-    # =========================================================================
-
-    def _detect_conflict(self, title: str, local_data: dict, remote_data: dict) -> bool:
-        """Detect if a conflict exists between local and remote versions.
-
-        Conflict exists if:
-        - Both local and remote have been modified since last sync
-        - The content (excluding timestamps) differs
-
-        Args:
-            title: Tiddler title
-            local_data: Local tiddler data dict
-            remote_data: Remote tiddler data dict
-
-        Returns:
-            True if conflict detected
-        """
-        # Get last sync time from cache
-        cached = self.tiddler_store.get_etag_cache(title)
-        last_sync = cached.get('last_sync_time', '') if cached else ''
-
-        local_modified = local_data.get('modified', '')
-        remote_modified = remote_data.get('modified', '')
-
-        # If no last sync, this is a new tiddler
-        if not last_sync:
-            return False
-
-        # Convert timestamps for comparison (they're in TiddlyWiki format)
-        local_changed = local_modified > last_sync
-        remote_changed = remote_modified > last_sync
-
-        if not (local_changed and remote_changed):
-            # Only one side changed - no conflict
-            return False
-
-        # Both changed - check if content differs
-        # Compare everything except timestamps and meta fields
-        ignore_fields = {'modified', 'created', '_meta'}
-
-        local_content = {k: v for k, v in local_data.items() if k not in ignore_fields}
-        remote_content = {k: v for k, v in remote_data.items() if k not in ignore_fields}
-
-        return local_content != remote_content
 
     # =========================================================================
     # Offline Queue Processing
@@ -475,8 +375,7 @@ class SyncCoordinator:
             "online": self._online,
             "syncing": self._sync_in_progress,
             "last_sync": self._last_sync,
-            "pending_push": len(self._push_queue) + self.tiddler_store.get_offline_queue_count(),
-            "conflicts": self.tiddler_store.get_conflict_count()
+            "pending_push": self.tiddler_store.get_offline_queue_count()
         }
 
     def _notify_status_change(self):
@@ -517,13 +416,16 @@ class SyncCoordinator:
         return self._online
 
     def force_sync(self):
-        """Force an immediate sync (called manually by user)."""
+        """Force an immediate sync (called manually by user).
+
+        Processes offline queue and polls S3 for remote changes.
+        Note: New client changes are already pushed immediately via queue_push().
+        """
         if not self._online:
             self._check_connectivity()
 
         if self._online:
             self._process_offline_queue()
-            self._process_push_queue()
             self._poll_for_changes()
 
     def initial_sync_from_s3(self):

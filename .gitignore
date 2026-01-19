@@ -49,6 +49,10 @@ src/data/wikis.json
 *~
 .DS_Store
 
+# Environment variables (credentials)
+.env
+.env.local
+
 # PyInstaller
 *.spec
 build/

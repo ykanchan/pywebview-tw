@@ -3,9 +3,10 @@
 # Build, install and show logs
 deploy: build-apk install logs
 
+# rm -rf src/app/data/*
 clean:
-	rm -rf src/app/data/*
 	rm -rf src/app/assets/*
+	rm -rf src/app/data/*
 	rm -rf src/app/index.html
 
 # Clean bin directory and build APK
@@ -46,8 +47,16 @@ build-tw:
 build-react:
 	cd react-app && npm run build
 
-run-clean: clean build-tw build-react
+run-clean: clean-all build-tw build-react
 	python src/main.py
 
 run:
 	python src/main.py
+
+clean-all: clean clean-s3
+
+# Delete all objects from S3 bucket
+clean-s3:
+	@echo "Deleting all objects from S3 bucket tiddlywiki-pywebview..."
+	aws s3 rm s3://tiddlywiki-pywebview --recursive --profile yashwinkanchan-dev
+
