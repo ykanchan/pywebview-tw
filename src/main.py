@@ -159,6 +159,10 @@ class WikiWindowAPI:
         This method is used by the sync adaptor for efficient synchronization.
         It returns only the titles of tiddlers that have changed, not the full content.
 
+        When S3 sync is enabled, this method first syncs with S3 (push pending changes,
+        pull remote changes) before returning SQLite changes. This way TiddlyWiki's
+        syncer controls the sync timing.
+
         Args:
             since_timestamp: ISO format timestamp. If None, returns all tiddlers.
             current_tiddlers: List of tiddler titles currently loaded in TiddlyWiki.
@@ -167,13 +171,31 @@ class WikiWindowAPI:
         Returns:
             dict: {
                 'modifications': [list of tiddler titles],
-                'deletions': [list of deleted tiddler titles]
+                'deletions': [list of deleted tiddler titles],
+                's3_sync': {optional sync stats if S3 enabled}
             }
         """
         try:
+            # If S3 sync is enabled, do S3 sync first
+            s3_sync_result = None
+            if self._sync_coordinator:
+                try:
+                    s3_sync_result = self._sync_coordinator.sync_and_get_changes()
+                except Exception as e:
+                    # Log error but continue - return local changes anyway
+                    print(f"[WikiWindowAPI] S3 sync error (continuing with local): {e}")
+                    import traceback
+                    traceback.print_exc()
+
+            # Get SQLite changes (includes any S3-pulled changes)
             result = self._tiddler_store.get_updated_tiddlers(
                 since_timestamp, current_tiddlers
             )
+
+            # Include S3 sync stats if available
+            if s3_sync_result:
+                result['s3_sync'] = s3_sync_result
+
             return result
         except Exception as e:
             print(f"[WikiWindowAPI] Error getting updated tiddlers: {e}")
@@ -279,25 +301,23 @@ class WikiWindowAPI:
 
         print(f"[WikiWindowAPI] Initializing S3 sync for wiki {self.wiki_id}")
 
-        # Create SyncCoordinator with status callback to push to TiddlyWiki
+        # Create SyncCoordinator with callbacks
+        # Note: No poll_interval - sync is driven by TiddlyWiki's syncer via get_updated_tiddlers()
         self._sync_coordinator = SyncCoordinator(
             wiki_id=self.wiki_id,
             tiddler_store=self._tiddler_store,
             s3_manager=self._s3_manager,
-            poll_interval=wiki_config.get("poll_interval_seconds", 30),
             on_status_change=self._push_status_to_tiddlywiki,
+            on_notification=self._push_notification_to_tiddlywiki,
+            on_sync_log=self._push_sync_log_to_tiddlywiki,
         )
-        print(f"[WikiWindowAPI] SyncCoordinator created with status callback")
+        print(f"[WikiWindowAPI] SyncCoordinator created (driven by TiddlyWiki syncer)")
 
-        # Register for tiddler changes
+        # Register for tiddler changes (for immediate push on save)
         self._tiddler_store.register_sync_callback(
             self._on_tiddler_change, events=["put", "delete"]
         )
-        print(f"[WikiWindowAPI] Sync callback registered")
-
-        # Start background sync
-        self._sync_coordinator.start()
-        print(f"[WikiWindowAPI] Background sync started")
+        print(f"[WikiWindowAPI] Sync callback registered for immediate push")
 
     def _on_tiddler_change(self, event: str, title: str, data: Optional[str] = None):
         """Handle tiddler change events for S3 sync.
@@ -356,6 +376,39 @@ class WikiWindowAPI:
         except Exception as e:
             print(f"[WikiWindowAPI] Error pushing status to TiddlyWiki: {e}")
 
+    def _push_notification_to_tiddlywiki(self, notification: dict):
+        """Push a notification to TiddlyWiki via evaluate_js.
+
+        This is called by SyncCoordinator when a notification should be shown.
+
+        Args:
+            notification: Notification dict with id, title, type, message, timestamp
+        """
+        if not self._window:
+            print("[WikiWindowAPI] Cannot push notification - no window reference")
+            return
+
+        try:
+            import json
+
+            notification_json = json.dumps(notification)
+            js_code = f"""
+            (function() {{
+                if (window.$tw && $tw.wiki) {{
+                    // Dispatch custom event for toast notification
+                    var event = new CustomEvent('sync-notification', {{
+                        detail: {notification_json}
+                    }});
+                    document.dispatchEvent(event);
+                    console.log('[PyWebView] Sync notification dispatched:', {notification_json});
+                }}
+            }})();
+            """
+            self._window.evaluate_js(js_code)
+            print(f"[WikiWindowAPI] Pushed notification to TiddlyWiki: {notification['type']}")
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error pushing notification to TiddlyWiki: {e}")
+
     def get_s3_sync_status(self) -> dict:
         """Get current S3 sync status.
 
@@ -382,10 +435,43 @@ class WikiWindowAPI:
             return {"error": str(e)}
 
     def stop_sync(self):
-        """Stop the sync coordinator (called when window closes)."""
+        """Clean up sync coordinator (called when window closes).
+
+        Note: No background thread to stop since sync is driven by TiddlyWiki's syncer.
+        This method is kept for interface compatibility.
+        """
         if self._sync_coordinator:
-            self._sync_coordinator.stop()
-            print(f"[WikiWindowAPI] Stopped S3 sync for wiki {self.wiki_id}")
+            print(f"[WikiWindowAPI] Cleaning up S3 sync for wiki {self.wiki_id}")
+            # No thread to stop - sync is driven by TiddlyWiki's syncer
+            self._sync_coordinator = None
+
+    def _push_sync_log_to_tiddlywiki(self, message: str):
+        """Push a sync log message to TiddlyWiki's syncer.logger.
+
+        This is called by SyncCoordinator when a sync event should be logged.
+
+        Args:
+            message: Log message to send to syncer.logger
+        """
+        if not self._window:
+            print("[WikiWindowAPI] Cannot push sync log - no window reference")
+            return
+
+        try:
+            # Escape the message for JavaScript
+            escaped_message = message.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
+            js_code = f"""
+            (function() {{
+                if (window.$tw && $tw.syncer && $tw.syncer.logger) {{
+                    $tw.syncer.logger.log('{escaped_message}');
+                }} else {{
+                    console.log('[S3 Sync]', '{escaped_message}');
+                }}
+            }})();
+            """
+            self._window.evaluate_js(js_code)
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error pushing sync log to TiddlyWiki: {e}")
 
     # =========================================================================
     # Version History Methods
@@ -528,6 +614,7 @@ class WikiWindowAPI:
 
             traceback.print_exc()
             return {"error": str(e)}
+
 
 
 class MultiWikiApp:
@@ -945,6 +1032,38 @@ class MultiWikiApp:
         if self._mobile_wiki_api:
             return self._mobile_wiki_api.force_sync()
         return {"error": "No wiki open"}
+
+    def get_sync_audit_log(
+        self, limit: int = 100, offset: int = 0, action_filter: str = None
+    ) -> dict:
+        """Proxy to WikiWindowAPI.get_sync_audit_log for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.get_sync_audit_log(limit, offset, action_filter)
+        return {"error": "No wiki open"}
+
+    def get_pending_notifications(self) -> dict:
+        """Proxy to WikiWindowAPI.get_pending_notifications for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.get_pending_notifications()
+        return {"notifications": []}
+
+    def acknowledge_notification(self, notification_id: str) -> dict:
+        """Proxy to WikiWindowAPI.acknowledge_notification for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.acknowledge_notification(notification_id)
+        return {"success": False, "error": "No wiki open"}
+
+    def acknowledge_all_notifications(self) -> dict:
+        """Proxy to WikiWindowAPI.acknowledge_all_notifications for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.acknowledge_all_notifications()
+        return {"success": False, "error": "No wiki open"}
+
+    def get_conflict_count(self) -> dict:
+        """Proxy to WikiWindowAPI.get_conflict_count for mobile."""
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.get_conflict_count()
+        return {"notification_count": 0}
 
     # =========================================================================
     # S3 Configuration API Methods

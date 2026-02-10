@@ -1,0 +1,62 @@
+title: $:/plugins/ykanchan/TWikiAppPlugin/ui/SideBar/Conflicts
+tags: $:/tags/SideBar
+caption: {{$:/plugins/ykanchan/TWikiAppPlugin/ui/SideBar/Conflicts/Caption}}
+list-before: $:/plugins/ykanchan/TWikiAppPlugin/ui/SideBar/SyncLog
+
+\define conflict-count()
+<$count filter="[tag[$:/tags/SyncConflict]]"/>
+\end
+
+\define resolve-keep-remote(conflict)
+<$button class="tc-sidebar-conflict-btn tc-sidebar-conflict-btn-remote" tooltip="Keep remote version, discard your changes">
+<$action-deletetiddler $tiddler="$conflict$"/>
+Keep Remote
+</$button>
+\end
+
+\define resolve-keep-local(conflict, original)
+<$button class="tc-sidebar-conflict-btn tc-sidebar-conflict-btn-local" tooltip="Overwrite remote with your changes">
+<$action-sendmessage $message="tm-resolve-conflict-keep-local" conflict="$conflict$" original="$original$"/>
+Keep Local
+</$button>
+\end
+
+\define conflict-item(conflict)
+<$set name="originalTitle" value={{$conflict$!!conflict-original-title}}>
+<div class="tc-sidebar-conflict-item">
+<div class="tc-sidebar-conflict-header">
+<span class="tc-sidebar-conflict-icon">&#x26A0;</span>
+<$link to=<<originalTitle>> class="tc-sidebar-conflict-title"><<originalTitle>></$link>
+</div>
+<div class="tc-sidebar-conflict-meta">
+<$view tiddler="$conflict$" field="conflict-detected" format="relativedate"/>
+</div>
+<div class="tc-sidebar-conflict-actions">
+<$link to="$conflict$" class="tc-sidebar-conflict-btn tc-sidebar-conflict-btn-view">View Conflict</$link>
+<$macrocall $name="resolve-keep-remote" conflict="$conflict$"/>
+</div>
+</div>
+</$set>
+\end
+
+<div class="tc-sidebar-conflicts-container">
+
+<$list filter="[tag[$:/tags/SyncConflict]limit[1]]" variable="dummy">
+<div class="tc-sidebar-conflicts-header">
+<span class="tc-sidebar-conflicts-count"><<conflict-count>> conflict(s)</span>
+</div>
+</$list>
+
+<$list filter="[tag[$:/tags/SyncConflict]]" variable="conflictTiddler">
+<$macrocall $name="conflict-item" conflict=<<conflictTiddler>>/>
+</$list>
+
+<$list filter="[tag[$:/tags/SyncConflict]count[]match[0]]" variable="dummy">
+<div class="tc-sidebar-conflicts-empty">
+<div class="tc-sidebar-conflicts-empty-icon">&#x2713;</div>
+<div class="tc-sidebar-conflicts-empty-text">No sync conflicts</div>
+<div class="tc-sidebar-conflicts-empty-subtext">All tiddlers are in sync</div>
+</div>
+</$list>
+
+</div>

@@ -85,8 +85,26 @@ PyWebViewSyncAdaptor.prototype.getUpdatedTiddlers = function (syncer, callback) 
 
     pywebview.api.get_updated_tiddlers(lastSyncTime, currentTiddlers)
         .then(function (result) {
-            // Result format: {modifications: [titles], deletions: [titles]}
+            // Result format: {modifications: [titles], deletions: [titles], s3_sync: {...}}
             self.logger.log("Retrieved updates: " + result.modifications.length + " modifications, " + result.deletions.length + " deletions");
+
+            // Log S3 sync status to syncer.logger (shown in sync log modal)
+            if (result.s3_sync && syncer.logger) {
+                var s3 = result.s3_sync;
+                if (s3.online) {
+                    if (s3.pushed > 0 || s3.pulled > 0 || s3.conflicts > 0) {
+                        syncer.logger.log("S3 sync: " + s3.pushed + " pushed, " + s3.pulled + " pulled" +
+                            (s3.conflicts > 0 ? ", " + s3.conflicts + " conflicts" : ""));
+                    }
+                } else {
+                    syncer.logger.log("S3 sync: offline (changes queued)");
+                }
+                if (s3.errors && s3.errors.length > 0) {
+                    s3.errors.forEach(function(err) {
+                        syncer.logger.log("S3 error: " + err);
+                    });
+                }
+            }
 
             // Update last sync time
             syncer.lastSyncTime = new Date().toISOString();
@@ -95,6 +113,9 @@ PyWebViewSyncAdaptor.prototype.getUpdatedTiddlers = function (syncer, callback) 
         })
         .catch(function (err) {
             self.logger.log("Error getting updated tiddlers:", err);
+            if (syncer.logger) {
+                syncer.logger.log("Sync error: " + err);
+            }
             callback(err);
         });
 };
@@ -396,6 +417,66 @@ if ($tw.browser) {
             var versionHistory = require("$:/plugins/ykanchan/TWikiAppPlugin/version-history-modal.js");
             versionHistory.showVersionHistory(tiddlerTitle);
         }
+        return false;
+    });
+
+    // Listen for conflict dashboard message
+    $tw.rootWidget.addEventListener("tm-show-conflict-dashboard", function(event) {
+        var conflictDashboard = require("$:/plugins/ykanchan/TWikiAppPlugin/conflict-dashboard-modal.js");
+        conflictDashboard.showConflictDashboard();
+        return false;
+    });
+
+    // Listen for sync-notification custom event from Python
+    document.addEventListener("sync-notification", function(event) {
+        var notification = event.detail;
+        if (notification) {
+            var notificationHandler = require("$:/plugins/ykanchan/TWikiAppPlugin/conflict-notifications.js");
+            notificationHandler.showToast(notification);
+        }
+    });
+
+    // Listen for conflict resolution: keep local version
+    $tw.rootWidget.addEventListener("tm-resolve-conflict-keep-local", function(event) {
+        var conflictTitle = event.conflict;
+        var originalTitle = event.original;
+
+        if (!conflictTitle || !originalTitle) {
+            console.error("[SyncAdaptor] Missing conflict or original title for tm-resolve-conflict-keep-local");
+            return false;
+        }
+
+        var conflictTiddler = $tw.wiki.getTiddler(conflictTitle);
+        if (!conflictTiddler) {
+            console.error("[SyncAdaptor] Conflict tiddler not found:", conflictTitle);
+            return false;
+        }
+
+        // Copy conflict content to original (excluding conflict metadata)
+        var newFields = {};
+        Object.keys(conflictTiddler.fields).forEach(function(key) {
+            if (!key.startsWith("conflict-") && key !== "title") {
+                newFields[key] = conflictTiddler.fields[key];
+            }
+        });
+        newFields.title = originalTitle;
+
+        // Remove $:/tags/SyncConflict from tags
+        if (newFields.tags) {
+            var tags = $tw.utils.parseStringArray(newFields.tags);
+            tags = tags.filter(function(t) {
+                return t !== "$:/tags/SyncConflict";
+            });
+            newFields.tags = tags;
+        }
+
+        // Add tiddler (this will trigger sync to S3)
+        $tw.wiki.addTiddler(new $tw.Tiddler(newFields));
+
+        // Delete the conflict tiddler
+        $tw.wiki.deleteTiddler(conflictTitle);
+
+        console.log("[SyncAdaptor] Resolved conflict - kept local:", originalTitle);
         return false;
     });
 }

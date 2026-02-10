@@ -1,0 +1,11 @@
+title: $:/plugins/ykanchan/TWikiAppPlugin/ui/Buttons/SyncLog
+tags: $:/tags/PageControls
+caption: {{$:/core/images/list}} Sync Log
+description: Show sync log
+
+<$reveal type="match" state="$:/temp/S3SyncStatus!!s3_enabled" text="true">
+<$button class="tc-btn-invisible" tooltip="View Sync Log" aria-label="Sync Log">
+<$action-sendmessage $message="tm-show-sync-log"/>
+{{$:/core/images/list}}
+</$button>
+</$reveal>

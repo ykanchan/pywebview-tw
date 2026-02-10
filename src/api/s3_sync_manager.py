@@ -625,6 +625,62 @@ class S3SyncManager:
     # Version History Methods
     # =========================================================================
 
+    def has_delete_marker(self, wiki_id: str, title_hash: str) -> bool:
+        """Check if the latest version of a tiddler is a delete marker.
+
+        This is used to detect Scenario 4: local save when remote was deleted.
+        A delete marker indicates the tiddler was explicitly deleted on S3
+        (as opposed to never existing, which would return 404).
+
+        Args:
+            wiki_id: Wiki identifier
+            title_hash: SHA256 hash of tiddler title
+
+        Returns:
+            True if the latest version is a delete marker, False otherwise
+            (including if the object never existed)
+
+        Raises:
+            NetworkError: If connection to S3 fails
+            AuthenticationError: If AWS credentials are invalid
+            S3SyncError: For other S3 errors
+        """
+        s3_key = self._get_tiddler_key(wiki_id, title_hash)
+
+        try:
+            # List versions with limit 1 to get just the latest
+            response = self._client.list_object_versions(
+                Bucket=self.bucket,
+                Prefix=s3_key,
+                MaxKeys=1
+            )
+
+            # Check if there's a delete marker that matches our exact key
+            for marker in response.get("DeleteMarkers", []):
+                if marker["Key"] == s3_key and marker.get("IsLatest", False):
+                    print(f"[S3SyncManager] Found delete marker for {title_hash}")
+                    return True
+
+            # Also check Versions - if there's a latest version, no delete marker
+            for version in response.get("Versions", []):
+                if version["Key"] == s3_key and version.get("IsLatest", False):
+                    return False
+
+            # No versions at all - object never existed
+            return False
+
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            error_code = e.response.get("Error", {}).get("Code")
+            if error_code == "NoSuchKey":
+                return False
+            self._handle_client_error(e, f"check delete marker for {title_hash}")
+
     def get_tiddler_versions(
         self, wiki_id: str, title_hash: str, limit: int = 50
     ) -> list[dict]:

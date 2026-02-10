@@ -481,6 +481,11 @@ class TiddlerStore:
             print(f"[TiddlerStore] Skipping sync callback for phantom tiddler: {title}")
             return
 
+        # Skip conflict tiddlers - they are LOCAL-ONLY and should not be synced to S3
+        if title.startswith('[CONFLICT]'):
+            print(f"[TiddlerStore] Skipping sync callback for conflict tiddler: {title}")
+            return
+
         print(f"[TiddlerStore] _trigger_sync_callbacks: event={event}, title={title}, num_callbacks={len(self._sync_callbacks)}")
         for callback, events in self._sync_callbacks:
             if 'all' in events or event in events:
@@ -728,6 +733,22 @@ class TiddlerStore:
             cursor = self.db_conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM offline_queue")
             return cursor.fetchone()[0]
+
+    # =========================================================================
+    # Utility Methods
+    # =========================================================================
+
+    def get_cached_remote_etag(self, title: str) -> Optional[str]:
+        """Get the cached remote ETag for a tiddler.
+
+        Args:
+            title: Tiddler title
+
+        Returns:
+            The cached remote ETag, or None if not cached
+        """
+        cache = self.get_etag_cache(title)
+        return cache["remote_etag"] if cache else None
 
     def close(self):
         """Close the database connection."""
