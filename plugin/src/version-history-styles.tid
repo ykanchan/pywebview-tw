@@ -318,6 +318,211 @@ tags: $:/tags/Stylesheet
     border-color: #555;
 }
 
+/* Diff button */
+.version-diff-btn {
+    background-color: #e67e22;
+    color: white;
+    border-color: #e67e22;
+}
+
+.version-diff-btn:hover {
+    background-color: #d35400;
+    border-color: #d35400;
+}
+
+/* Wide modal for diff view */
+.version-history-modal-wide {
+    max-width: 900px;
+}
+
+/* Inline diff container */
+.diff-inline-container {
+    margin-top: 8px;
+}
+
+.diff-inline {
+    font-family: monospace;
+    font-size: 13px;
+    line-height: 1.6;
+    border: 1px solid #dee2e6;
+    border-radius: 4px;
+    overflow-x: auto;
+}
+
+/* Diff line types */
+.diff-line-add,
+.diff-line-del,
+.diff-line-ctx,
+.diff-line-hdr {
+    display: flex;
+    padding: 0 8px;
+    min-height: 1.6em;
+}
+
+.diff-line-add {
+    background-color: #e6ffec;
+}
+
+.diff-line-del {
+    background-color: #ffebe9;
+}
+
+.diff-line-ctx {
+    background-color: white;
+}
+
+.diff-line-hdr {
+    background-color: #ddf4ff;
+    color: #0969da;
+    font-weight: 600;
+}
+
+/* Line prefix (+/-/space) */
+.diff-line-prefix {
+    display: inline-block;
+    width: 16px;
+    min-width: 16px;
+    text-align: center;
+    color: #666;
+    user-select: none;
+}
+
+.diff-line-add .diff-line-prefix {
+    color: #1a7f37;
+}
+
+.diff-line-del .diff-line-prefix {
+    color: #cf222e;
+}
+
+/* Line text content */
+.diff-line-text {
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    flex: 1;
+}
+
+/* Character-level highlights (darker shade within the line background) */
+.diff-char-add {
+    background-color: #abf2bc;
+    border-radius: 2px;
+}
+
+.diff-char-del {
+    background-color: #ff8182;
+    border-radius: 2px;
+}
+
+/* Diff legend */
+.diff-legend {
+    display: flex;
+    gap: 16px;
+    margin-bottom: 8px;
+    font-size: 12px;
+}
+
+.diff-legend-add,
+.diff-legend-del {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.diff-legend-add::before,
+.diff-legend-del::before {
+    content: '';
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border-radius: 2px;
+}
+
+.diff-legend-add::before {
+    background-color: #e6ffec;
+    border: 1px solid #abf2bc;
+}
+
+.diff-legend-del::before {
+    background-color: #ffebe9;
+    border: 1px solid #ff8182;
+}
+
+/* No changes message */
+.diff-no-changes {
+    text-align: center;
+    padding: 40px 20px;
+    color: #666;
+}
+
+.diff-meta-hint {
+    font-size: 13px;
+    color: #999;
+    margin-top: 8px;
+}
+
+/* Diff checkbox selection */
+.version-checkbox-label {
+    display: flex;
+    align-items: center;
+    margin-right: 12px;
+    flex-shrink: 0;
+}
+
+.version-diff-checkbox {
+    width: 16px;
+    height: 16px;
+    cursor: pointer;
+    accent-color: #e67e22;
+}
+
+.version-diff-checkbox:disabled {
+    cursor: default;
+    opacity: 0.3;
+}
+
+.version-item.diff-checked {
+    background-color: #fff8f0;
+    border-left: 3px solid #e67e22;
+}
+
+/* Compare bar (appears when 2 checked) */
+.diff-compare-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px;
+    background-color: #fff3e0;
+    border: 1px solid #ffe0b2;
+    border-radius: 6px;
+    margin-bottom: 12px;
+}
+
+.diff-compare-bar-text {
+    font-size: 14px;
+    color: #e65100;
+    font-weight: 500;
+}
+
+.diff-compare-btn {
+    padding: 6px 16px;
+    font-weight: 600;
+}
+
+/* Diff comparison info header */
+.diff-comparison-info {
+    padding: 10px 16px;
+    background-color: #f8f9fa;
+    border: 1px solid #dee2e6;
+    border-radius: 6px;
+    margin-bottom: 12px;
+    font-size: 14px;
+    color: #555;
+}
+
+.diff-comparison-info strong {
+    color: #333;
+}
+
 /* Mobile responsive */
 @media (max-width: 600px) {
     .version-history-modal {

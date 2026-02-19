@@ -21,6 +21,12 @@ from .s3_sync_manager import (
 from .tiddler_store import TiddlerStore
 
 
+# Tiddlers that change frequently on every device and should skip conflict detection.
+# They still sync, but always use last-write-wins without logging/notifications.
+CONFLICT_SKIP_TITLES = frozenset([
+    '$:/StoryList',
+])
+
 # Binary content types that don't support text diff
 BINARY_CONTENT_TYPES = frozenset([
     'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml',
@@ -73,6 +79,8 @@ class SyncCoordinator:
         self._online = True
         self._last_sync: Optional[str] = None
         self._sync_in_progress = False
+        self._overwrite_log_dirty = False
+        self._restored_titles = []  # titles restored during immediate push (Scenario 4)
 
         print(f"[SyncCoordinator] Initialized for wiki {wiki_id}")
 
@@ -105,7 +113,9 @@ class SyncCoordinator:
             'pushed': 0,
             'pulled': 0,
             'conflicts': 0,
-            'errors': []
+            'errors': [],
+            'downloaded_titles': [],
+            'deleted_titles': []
         }
 
         self._sync_in_progress = True
@@ -131,6 +141,8 @@ class SyncCoordinator:
             pull_result = self._pull_from_s3()
             result['pulled'] = pull_result.get('pulled', 0)
             result['conflicts'] += pull_result.get('conflicts', 0)
+            result['downloaded_titles'] = pull_result.get('downloaded_titles', [])
+            result['deleted_titles'] = pull_result.get('deleted_titles', [])
             if pull_result.get('errors'):
                 result['errors'].extend(pull_result['errors'])
 
@@ -151,6 +163,21 @@ class SyncCoordinator:
         finally:
             self._sync_in_progress = False
             self._notify_status_change()
+
+        # If overwrite log was updated (this cycle or a previous immediate push),
+        # include it so TiddlyWiki picks it up (system tiddlers are filtered by default)
+        if self._overwrite_log_dirty:
+            if '$:/SyncOverwriteLog' not in result['downloaded_titles']:
+                result['downloaded_titles'].append('$:/SyncOverwriteLog')
+            self._overwrite_log_dirty = False
+
+        # If tiddlers were restored during immediate push (Scenario 4),
+        # include them so TiddlyWiki picks them up on this sync cycle
+        if self._restored_titles:
+            for restored_title in self._restored_titles:
+                if restored_title not in result['downloaded_titles']:
+                    result['downloaded_titles'].append(restored_title)
+            self._restored_titles = []
 
         return result
 
@@ -196,6 +223,16 @@ class SyncCoordinator:
         }
 
         print(f"[SyncCoordinator] Client change detected: {operation} for: {title}")
+
+        # Skip draft tiddlers — they are temporary and should not be synced
+        if operation == 'put' and tiddler_data:
+            try:
+                data = json.loads(tiddler_data)
+                if data.get('draft.title') or data.get('draft.of'):
+                    print(f"[SyncCoordinator] Skipping draft tiddler: {title}")
+                    return
+            except (json.JSONDecodeError, TypeError):
+                pass
 
         # Try to push immediately if online
         if self._online:
@@ -244,44 +281,51 @@ class SyncCoordinator:
         result = {'success': False, 'conflict': False, 'action': None}
 
         if operation == 'put':
-            # Get cached ETag (what we last knew about remote)
-            cached_etag = self.tiddler_store.get_cached_remote_etag(title)
+            skip_conflict = title in CONFLICT_SKIP_TITLES
 
-            # Check for Scenario 4: Remote was deleted (delete marker exists)
-            if self.s3_manager.has_delete_marker(self.wiki_id, title_hash):
-                # Remote was deleted, but we have local changes
-                # Upload anyway (undelete) and notify user
-                new_etag = self.s3_manager.upload_tiddler(
-                    self.wiki_id, title, tiddler_data
-                )
-                self.tiddler_store.update_etag_cache(
-                    title, local_etag=new_etag, remote_etag=new_etag, sync_status='synced'
-                )
+            if not skip_conflict:
+                # Get cached ETag (what we last knew about remote)
+                cached_etag = self.tiddler_store.get_cached_remote_etag(title)
+                print(f"[SyncCoordinator] Push '{title}' - cached_etag={cached_etag}, title_hash={title_hash}")
 
-                # Log and notify
-                self._log_sync(f"S3: UNDELETE '{title}' - was deleted elsewhere, your version uploaded")
-                self._notify_user(
-                    title, 'undelete',
-                    f"'{title}' was deleted elsewhere - your version was uploaded"
-                )
-                print(f"[SyncCoordinator] Undeleted on S3: {title}")
-                self._last_sync = datetime.utcnow().isoformat() + 'Z'
-                result['success'] = True
-                result['action'] = 'UNDELETE'
-                return result
+                # Scenario 2: Remote was deleted, but we have local changes — local wins
+                if self.s3_manager.has_delete_marker(self.wiki_id, title_hash):
+                    # Re-upload local version (un-delete on S3)
+                    new_etag = self.s3_manager.upload_tiddler(
+                        self.wiki_id, title, tiddler_data
+                    )
+                    self.tiddler_store.update_etag_cache(
+                        title, local_etag=new_etag, remote_etag=new_etag, sync_status='synced'
+                    )
 
-            # Check for Scenario 1 & 2: Edit/Create conflict
-            # Get current remote ETag to see if it changed
-            current_remote_etag = self.s3_manager.get_object_etag(self.wiki_id, title_hash)
+                    print(f"[SyncCoordinator] Re-upload '{title}' - new_etag={new_etag}")
+                    self._log_sync(f"S3: OVERWRITE '{title}' - re-uploaded (was deleted remotely)")
+                    self._log_overwrite(title, "Local version re-uploaded over remote deletion")
+                    self._notify_user(
+                        title, 'overwrite',
+                        f"'{title}' was deleted on another device — your version was re-uploaded"
+                    )
+                    print(f"[SyncCoordinator] Re-uploaded over remote deletion: {title}")
+                    result['success'] = True
+                    result['action'] = 'OVERWRITE'
+                    return result
 
-            if current_remote_etag and cached_etag and current_remote_etag != cached_etag:
-                # Remote changed since we last synced - CONFLICT!
-                self._handle_edit_conflict(title, tiddler_data, current_remote_etag)
-                result['conflict'] = True
-                result['action'] = 'CONFLICT'
-                return result
+                # Scenario 1 & 3: Edit/Create conflict — local wins
+                current_remote_etag = self.s3_manager.get_object_etag(self.wiki_id, title_hash)
 
-            # No conflict - normal upload
+                print(f"[SyncCoordinator] Push '{title}' - remote_etag={current_remote_etag}")
+
+                # Overwrite if:
+                # - Remote exists AND cached etag differs (remote changed since last sync)
+                # - Remote exists but we have NO cached etag (create conflict — both sides created it)
+                if current_remote_etag and (not cached_etag or current_remote_etag != cached_etag):
+                    # Remote changed since we last synced — overwrite with local version
+                    self._handle_overwrite(title, tiddler_data)
+                    result['success'] = True
+                    result['action'] = 'OVERWRITE'
+                    return result
+
+            # No conflict (or conflict skipped) - normal upload
             new_etag = self.s3_manager.upload_tiddler(
                 self.wiki_id, title, tiddler_data
             )
@@ -293,11 +337,41 @@ class SyncCoordinator:
 
             # Log the upload
             self._log_sync(f"S3: UPLOAD '{title}'")
-            print(f"[SyncCoordinator] Pushed to S3: {title}")
+            print(f"[SyncCoordinator] Pushed to S3: {title} - new_etag={new_etag}")
             result['success'] = True
             result['action'] = 'UPLOAD'
 
         elif operation == 'delete':
+            # Scenario 4: Check if remote was modified since last sync before deleting
+            cached_etag = self.tiddler_store.get_cached_remote_etag(title)
+            if cached_etag and title not in CONFLICT_SKIP_TITLES:
+                current_remote_etag = self.s3_manager.get_object_etag(self.wiki_id, title_hash)
+                if current_remote_etag and current_remote_etag != cached_etag:
+                    # Remote was modified — remote wins, restore locally instead of deleting
+                    print(f"[SyncCoordinator] Scenario 4: '{title}' deleted locally but remote modified (cached={cached_etag}, remote={current_remote_etag})")
+                    download_result = self.s3_manager.download_tiddler(self.wiki_id, title_hash)
+                    if download_result and download_result.get('tiddler_json'):
+                        self.tiddler_store.put_tiddler(
+                            title, download_result['tiddler_json'], source='s3'
+                        )
+                        self.tiddler_store.update_etag_cache(
+                            title,
+                            remote_etag=download_result['etag'],
+                            sync_status='synced'
+                        )
+                        self._log_sync(f"S3: RESTORED '{title}' (deleted locally, modified remotely)")
+                        self._log_overwrite(title, "Remote version restored over local deletion")
+                        self._notify_user(
+                            title, 'overwrite',
+                            f"'{title}' was deleted locally but modified on another device — restored"
+                        )
+                        self._restored_titles.append(title)
+                        print(f"[SyncCoordinator] Restored (remote wins): {title}")
+                        result['success'] = True
+                        result['action'] = 'RESTORED'
+                        return result
+
+            # No remote modification — proceed with delete
             self.s3_manager.delete_tiddler(self.wiki_id, title_hash)
             self.tiddler_store.delete_etag_cache(title)
 
@@ -310,80 +384,70 @@ class SyncCoordinator:
         self._last_sync = datetime.utcnow().isoformat() + 'Z'
         return result
 
-    def _handle_edit_conflict(self, title: str, local_tiddler_json: str, remote_etag: str):
-        """Handle edit/create conflict (Scenario 1 & 2).
+    def _handle_overwrite(self, title: str, local_tiddler_json: str):
+        """Handle edit/create overwrite (Scenario 1 & 3) — local wins.
 
-        Resolution:
-        1. Download remote version → store as canonical
-        2. Create conflict tiddler with local version
-        3. Notify user
+        Last-write-wins: upload local version over remote changes.
+        S3 versioning preserves the overwritten remote version.
 
         Args:
             title: Tiddler title
             local_tiddler_json: Local version as JSON string
-            remote_etag: Current remote ETag
         """
-        title_hash = self.s3_manager.title_to_hash(title)
-
-        # Download the remote version
-        remote_result = self.s3_manager.download_tiddler(self.wiki_id, title_hash)
-        if not remote_result:
-            # Remote doesn't exist? Shouldn't happen, but handle gracefully
-            print(f"[SyncCoordinator] Conflict detection error: remote not found for {title}")
-            return
-
-        # Store remote version as the canonical tiddler
-        remote_data = remote_result['tiddler_data']
-        self.tiddler_store.put_tiddler(title, remote_result['tiddler_json'], source='s3')
-        self.tiddler_store.update_etag_cache(
-            title, remote_etag=remote_result['etag'], sync_status='synced'
+        # Upload local version (overwrites remote)
+        new_etag = self.s3_manager.upload_tiddler(
+            self.wiki_id, title, local_tiddler_json
         )
 
-        # Create conflict tiddler from local version
-        local_data = json.loads(local_tiddler_json)
-        self._create_conflict_tiddler(title, local_data)
+        # Update ETag cache
+        self.tiddler_store.update_etag_cache(
+            title, local_etag=new_etag, remote_etag=new_etag, sync_status='synced'
+        )
 
         # Log and notify
-        self._log_sync(f"S3: CONFLICT '{title}' - remote kept, local saved as [CONFLICT]")
+        self._log_sync(f"S3: OVERWRITE '{title}' - local version overwrote remote changes")
+        self._log_overwrite(title, "Local version overwrote remote changes")
         self._notify_user(
-            title, 'conflict',
-            f"Sync conflict for '{title}' - your changes saved as [CONFLICT] tiddler"
+            title, 'overwrite',
+            f"'{title}' had remote changes — your local version was kept"
         )
-        print(f"[SyncCoordinator] Handled edit conflict for: {title}")
+        print(f"[SyncCoordinator] Overwrite (local wins): {title}")
 
-    def _create_conflict_tiddler(self, original_title: str, local_data: dict):
-        """Create a conflict tiddler to preserve local version.
-
-        Conflict tiddlers are LOCAL-ONLY (not synced to S3).
+    def _log_overwrite(self, title: str, event: str):
+        """Append an entry to the local-only $:/SyncOverwriteLog tiddler.
 
         Args:
-            original_title: Original tiddler title
-            local_data: Local tiddler data dict
+            title: Tiddler that was overwritten
+            event: Human-readable description of what happened
         """
-        timestamp = datetime.utcnow().isoformat() + 'Z'
-        conflict_title = f"[CONFLICT] {original_title} - {timestamp}"
+        history_title = '$:/SyncOverwriteLog'
+        timestamp = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')
 
-        # Get existing tags or empty list
-        existing_tags = local_data.get('tags', [])
-        if isinstance(existing_tags, str):
-            # TiddlyWiki sometimes stores tags as space-separated string
-            existing_tags = existing_tags.split() if existing_tags else []
+        # Build new entry in wikitext
+        new_entry = f"| [[{title}]] | {event} | {timestamp} |\n"
 
-        # Build conflict tiddler
-        conflict_tiddler = {
-            **local_data,  # Preserve all fields from local version
-            'title': conflict_title,
-            'tags': existing_tags + ['$:/tags/SyncConflict'],
-            'conflict-original-title': original_title,
-            'conflict-type': 'edit',
-            'conflict-detected': timestamp,
+        # Get existing content or start with header
+        existing = self.tiddler_store.get_tiddler(history_title)
+        if existing:
+            existing_data = json.loads(existing)
+            existing_text = existing_data.get('text', '')
+        else:
+            existing_text = '|!Tiddler|!Event|!Time|\n'
+
+        # Append new entry
+        updated_text = existing_text + new_entry
+
+        history_tiddler = {
+            'title': history_title,
+            'text': updated_text,
+            'type': 'text/vnd.tiddlywiki',
         }
+        history_json = json.dumps(history_tiddler)
 
-        conflict_json = json.dumps(conflict_tiddler)
-
-        # Store locally only (source='conflict' to skip S3 sync)
-        self.tiddler_store.put_tiddler(conflict_title, conflict_json, source='conflict')
-        print(f"[SyncCoordinator] Created conflict tiddler: {conflict_title}")
+        # Store locally only (source='conflict' prevents S3 sync)
+        self.tiddler_store.put_tiddler(history_title, history_json, source='conflict')
+        self._overwrite_log_dirty = True
+        print(f"[SyncCoordinator] Logged overwrite to $:/SyncOverwriteLog: {title}")
 
     # =========================================================================
     # Pull Operations (S3 -> SQLite)
@@ -395,7 +459,7 @@ class SyncCoordinator:
         Returns:
             dict with 'pulled', 'conflicts', 'errors' counts
         """
-        result = {'pulled': 0, 'conflicts': 0, 'errors': []}
+        result = {'pulled': 0, 'conflicts': 0, 'errors': [], 'downloaded_titles': [], 'deleted_titles': []}
 
         try:
             # Get all remote ETags
@@ -428,6 +492,8 @@ class SyncCoordinator:
             apply_result = self._apply_remote_changes(to_download, to_delete_local, remote_etags)
             result['pulled'] = apply_result.get('downloaded', 0) + apply_result.get('deleted', 0)
             result['conflicts'] = apply_result.get('conflicts', 0)
+            result['downloaded_titles'] = apply_result.get('downloaded_titles', [])
+            result['deleted_titles'] = apply_result.get('deleted_titles', [])
             if apply_result.get('errors'):
                 result['errors'].extend(apply_result['errors'])
 
@@ -459,7 +525,7 @@ class SyncCoordinator:
         Returns:
             dict with 'downloaded', 'deleted', 'conflicts', 'errors' counts
         """
-        result = {'downloaded': 0, 'deleted': 0, 'conflicts': 0, 'errors': []}
+        result = {'downloaded': 0, 'deleted': 0, 'conflicts': 0, 'errors': [], 'downloaded_titles': [], 'deleted_titles': []}
 
         # Download changed tiddlers
         for item in to_download:
@@ -484,10 +550,15 @@ class SyncCoordinator:
                             action = 'DOWNLOAD'
                             log_message = f"S3: DOWNLOAD '{title}' (new from remote)"
                         elif existing is None:
-                            # We had ETag cache (so we've synced this before) but local tiddler is gone
-                            # This is Scenario 3: deleted locally, exists remotely
+                            # Scenario 4: deleted locally, modified remotely — remote wins (restore)
                             action = 'RESTORED'
-                            log_message = f"S3: RESTORED '{title}' (was deleted locally, modified remotely)"
+                            log_message = f"S3: RESTORED '{title}' (deleted locally, modified remotely)"
+                            self._log_overwrite(title, "Remote version restored over local deletion")
+                            self._notify_user(
+                                title, 'overwrite',
+                                f"'{title}' was deleted locally but modified on another device — restored"
+                            )
+                            print(f"[SyncCoordinator] Restored (remote wins): {title}")
                         else:
                             action = 'DOWNLOAD'
                             log_message = f"S3: DOWNLOAD '{title}' (remote update)"
@@ -506,6 +577,7 @@ class SyncCoordinator:
                         self._log_sync(log_message)
                         print(f"[SyncCoordinator] {action}: {title}")
                         result['downloaded'] += 1
+                        result['downloaded_titles'].append(title)
 
             except S3SyncError as e:
                 error_msg = f"Error downloading {title_hash}: {e}"
@@ -560,6 +632,7 @@ class SyncCoordinator:
             self._log_sync(f"S3: DELETE_REMOTE '{title}' (removed from S3)")
             print(f"[SyncCoordinator] Deleted locally (removed from S3): {title}")
             result['deleted'] += 1
+            result['deleted_titles'].append(title)
 
         return result
 

@@ -28,6 +28,7 @@ function VersionHistoryModal(tiddlerTitle) {
     this.originalTitle = this.isPhantom ? tiddlerTitle.substring(18) : tiddlerTitle;
     this.versions = [];
     this.selectedVersion = null;
+    this.diffChecked = []; // version IDs checked for diff comparison (max 2)
 }
 
 /**
@@ -117,26 +118,30 @@ VersionHistoryModal.prototype.loadVersionHistory = function() {
 };
 
 /**
- * Render the version list
+ * Render the version list (normal mode)
  */
 VersionHistoryModal.prototype.renderVersionList = function() {
+    this.diffChecked = [];
     var content = this.modal.querySelector('.version-history-content');
-    var html = '<div class="version-list">';
 
+    // Compare bar (hidden until 2 checked)
+    var html = '<div class="diff-compare-bar" style="display:none;">';
+    html += '<span class="diff-compare-bar-text">2 versions selected</span>';
+    html += '<button class="version-btn version-diff-btn diff-compare-btn">Compare</button>';
+    html += '</div>';
+
+    html += '<div class="version-list">';
     for (var i = 0; i < this.versions.length; i++) {
-        var version = this.versions[i];
-        html += this.buildVersionItemHTML(version);
+        html += this.buildVersionItemHTML(this.versions[i]);
     }
-
     html += '</div>';
     content.innerHTML = html;
 
-    // Attach version item event listeners
     this.attachVersionItemListeners();
 };
 
 /**
- * Build HTML for a single version item
+ * Build HTML for a single version item (normal mode)
  */
 VersionHistoryModal.prototype.buildVersionItemHTML = function(version) {
     var timestamp = new Date(version.last_modified);
@@ -145,9 +150,13 @@ VersionHistoryModal.prototype.buildVersionItemHTML = function(version) {
     var size = this.formatSize(version.size);
     var badge = version.is_latest ? '<span class="version-badge-current">Current</span>' : '';
     var restoreButtonText = this.isPhantom ? 'Restore Tiddler' : 'Restore';
+    var disableCheckbox = this.versions.length < 2 ? ' disabled' : '';
 
     return `
         <div class="version-item" data-version-id="${this.escapeHtml(version.version_id)}">
+            <label class="version-checkbox-label">
+                <input type="checkbox" class="version-diff-checkbox" data-version-id="${this.escapeHtml(version.version_id)}"${disableCheckbox}>
+            </label>
             <div class="version-info">
                 <div class="version-time">
                     <strong>${this.escapeHtml(formattedTime)}</strong>
@@ -167,7 +176,7 @@ VersionHistoryModal.prototype.buildVersionItemHTML = function(version) {
 };
 
 /**
- * Attach event listeners to version items
+ * Attach event listeners to version items (normal mode)
  */
 VersionHistoryModal.prototype.attachVersionItemListeners = function() {
     var self = this;
@@ -191,7 +200,63 @@ VersionHistoryModal.prototype.attachVersionItemListeners = function() {
                 self.restoreVersion(versionId);
             });
         }
+
+        // Diff checkbox
+        var checkbox = item.querySelector('.version-diff-checkbox');
+        if (checkbox) {
+            checkbox.addEventListener('change', function() {
+                self.onDiffCheckboxChange(versionId, this.checked);
+            });
+        }
     });
+
+    // Compare button
+    var compareBtn = this.modal.querySelector('.diff-compare-btn');
+    if (compareBtn) {
+        compareBtn.addEventListener('click', function() {
+            if (self.diffChecked.length === 2) {
+                self.computeDiff(self.diffChecked[0], self.diffChecked[1]);
+            }
+        });
+    }
+};
+
+/**
+ * Handle diff checkbox change — enforce max 2 selections, toggle compare bar
+ */
+VersionHistoryModal.prototype.onDiffCheckboxChange = function(versionId, isChecked) {
+    if (isChecked) {
+        // If already at 2, uncheck the oldest selection
+        if (this.diffChecked.length >= 2) {
+            var removed = this.diffChecked.shift();
+            var oldCheckbox = this.modal.querySelector('.version-diff-checkbox[data-version-id="' + removed + '"]');
+            if (oldCheckbox) oldCheckbox.checked = false;
+            // Remove highlight from old item
+            var oldItem = oldCheckbox && oldCheckbox.closest('.version-item');
+            if (oldItem) oldItem.classList.remove('diff-checked');
+        }
+        this.diffChecked.push(versionId);
+    } else {
+        this.diffChecked = this.diffChecked.filter(function(id) { return id !== versionId; });
+    }
+
+    // Highlight checked items
+    var allItems = this.modal.querySelectorAll('.version-item');
+    var checked = this.diffChecked;
+    allItems.forEach(function(item) {
+        var vid = item.getAttribute('data-version-id');
+        if (checked.indexOf(vid) !== -1) {
+            item.classList.add('diff-checked');
+        } else {
+            item.classList.remove('diff-checked');
+        }
+    });
+
+    // Show/hide compare bar
+    var bar = this.modal.querySelector('.diff-compare-bar');
+    if (bar) {
+        bar.style.display = this.diffChecked.length === 2 ? 'flex' : 'none';
+    }
 };
 
 /**
@@ -255,6 +320,153 @@ VersionHistoryModal.prototype.showVersionPreview = function(tiddler, versionId) 
             self.restoreVersion(versionId);
         });
     }
+};
+
+/**
+ * Compute and display diff between two selected versions
+ */
+VersionHistoryModal.prototype.computeDiff = function(sourceVersionId, targetVersionId) {
+    var self = this;
+
+    // Show loading
+    var content = this.modal.querySelector('.version-history-content');
+    content.innerHTML = '<div class="version-history-loading"><div class="spinner"></div><p>Computing diff...</p></div>';
+
+    // Widen modal for diff view
+    this.modal.classList.add('version-history-modal-wide');
+
+    // Determine which is older and which is newer based on position in the list (sorted newest-first)
+    var sourceIdx = -1, targetIdx = -1;
+    for (var i = 0; i < this.versions.length; i++) {
+        if (this.versions[i].version_id === sourceVersionId) sourceIdx = i;
+        if (this.versions[i].version_id === targetVersionId) targetIdx = i;
+    }
+
+    // Higher index = older version. Pass older as "old" and newer as "new" to the diff
+    var oldVersionId, newVersionId;
+    if (sourceIdx > targetIdx) {
+        oldVersionId = sourceVersionId;
+        newVersionId = targetVersionId;
+    } else {
+        oldVersionId = targetVersionId;
+        newVersionId = sourceVersionId;
+    }
+
+    // Fetch inline diff (character-level highlighting)
+    $tw.syncadaptor.diffTiddlerVersions(this.tiddlerTitle, oldVersionId, newVersionId, 'inline')
+        .then(function(result) {
+            self.showDiffView(result, sourceVersionId, targetVersionId);
+        })
+        .catch(function(error) {
+            console.error('[VersionHistory] Error computing diff:', error);
+            self.modal.classList.remove('version-history-modal-wide');
+            self.showError('Failed to compute diff: ' + error.message);
+        });
+};
+
+/**
+ * Show the inline diff view with character-level highlighting
+ */
+VersionHistoryModal.prototype.showDiffView = function(diffResult, sourceVersionId, targetVersionId) {
+    var self = this;
+    var content = this.modal.querySelector('.version-history-content');
+
+    // Build comparison header showing which versions are being compared
+    var sourceLabel = '', targetLabel = '';
+    for (var i = 0; i < this.versions.length; i++) {
+        var v = this.versions[i];
+        if (v.version_id === sourceVersionId) {
+            sourceLabel = this.formatTimestamp(new Date(v.last_modified));
+        }
+        if (v.version_id === targetVersionId) {
+            targetLabel = this.formatTimestamp(new Date(v.last_modified));
+        }
+    }
+
+    var comparisonInfo = '<div class="diff-comparison-info">Comparing <strong>' +
+        this.escapeHtml(sourceLabel) + '</strong> with <strong>' +
+        this.escapeHtml(targetLabel) + '</strong></div>';
+
+    if (!diffResult.text_changed) {
+        content.innerHTML = `
+            <div class="diff-view">
+                <div class="version-preview-header">
+                    <button class="version-back-btn">&larr; Back to list</button>
+                </div>
+                ${comparisonInfo}
+                <div class="diff-no-changes">
+                    <p>No text changes between these versions.</p>
+                    <p class="diff-meta-hint">Other fields (tags, modified date, etc.) may differ.</p>
+                </div>
+            </div>
+        `;
+    } else {
+        var diffHtml = this.renderInlineDiff(diffResult.diff);
+
+        content.innerHTML = `
+            <div class="diff-view">
+                <div class="version-preview-header">
+                    <button class="version-back-btn">&larr; Back to list</button>
+                </div>
+                ${comparisonInfo}
+                <div class="diff-legend">
+                    <span class="diff-legend-add">Added (newer)</span>
+                    <span class="diff-legend-del">Removed (older)</span>
+                </div>
+                <div class="diff-inline-container">
+                    ${diffHtml}
+                </div>
+            </div>
+        `;
+    }
+
+    // Attach back button listener
+    var backBtn = content.querySelector('.version-back-btn');
+    if (backBtn) {
+        backBtn.addEventListener('click', function() {
+            self.modal.classList.remove('version-history-modal-wide');
+            self.renderVersionList();
+        });
+    }
+};
+
+/**
+ * Render inline diff lines (from Python backend) as styled HTML.
+ * Each line has {type: 'context'|'add'|'delete'|'header', html: string}
+ * The html field is pre-escaped with <span> tags for character-level highlights.
+ */
+VersionHistoryModal.prototype.renderInlineDiff = function(lines) {
+    if (!lines || lines.length === 0) {
+        return '<div class="diff-no-changes"><p>No differences found.</p></div>';
+    }
+
+    var html = '<div class="diff-inline">';
+
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        var lineClass = 'diff-line-ctx';
+        var prefix = '&nbsp;';
+
+        if (line.type === 'header') {
+            lineClass = 'diff-line-hdr';
+            prefix = '';
+        } else if (line.type === 'delete') {
+            lineClass = 'diff-line-del';
+            prefix = '&minus;';
+        } else if (line.type === 'add') {
+            lineClass = 'diff-line-add';
+            prefix = '+';
+        }
+
+        html += '<div class="' + lineClass + '">';
+        html += '<span class="diff-line-prefix">' + prefix + '</span>';
+        // html field is pre-escaped by Python with <span> tags for char-level highlights
+        html += '<span class="diff-line-text">' + line.html + '</span>';
+        html += '</div>';
+    }
+
+    html += '</div>';
+    return html;
 };
 
 /**
@@ -407,7 +619,8 @@ VersionHistoryModal.prototype.formatTimestamp = function(date) {
         month: 'short',
         day: 'numeric',
         hour: '2-digit',
-        minute: '2-digit'
+        minute: '2-digit',
+        second: '2-digit'
     });
 };
 

@@ -951,3 +951,174 @@ class S3SyncManager:
             "tags_changed": tags_changed,
             "fields_changed": fields_changed,
         }
+
+    def diff_tiddler_versions(
+        self, wiki_id: str, title_hash: str,
+        version_id_old: str, version_id_new: str,
+        diff_format: str = 'unified'
+    ) -> Optional[dict]:
+        """Generate a text diff between two versions of a tiddler.
+
+        Args:
+            wiki_id: Wiki identifier
+            title_hash: SHA256 hash of tiddler title
+            version_id_old: VersionId of older version
+            version_id_new: VersionId of newer version
+            diff_format: 'unified' for unified diff lines, 'html' for side-by-side HTML table
+
+        Returns:
+            dict with diff results, or None if versions not found
+        """
+        import difflib
+
+        old_version = self.download_tiddler_version(wiki_id, title_hash, version_id_old)
+        new_version = self.download_tiddler_version(wiki_id, title_hash, version_id_new)
+
+        if not old_version or not new_version:
+            print(f"[S3SyncManager] Cannot diff - one or both versions not found")
+            return None
+
+        old_text = old_version["tiddler_data"].get("text", "")
+        new_text = new_version["tiddler_data"].get("text", "")
+
+        old_lines = old_text.splitlines(keepends=True)
+        new_lines = new_text.splitlines(keepends=True)
+
+        text_changed = old_text != new_text
+
+        if diff_format == 'html':
+            differ = difflib.HtmlDiff(wrapcolumn=80)
+            diff_output = differ.make_table(
+                old_lines, new_lines,
+                fromdesc='Previous Version', todesc='Current Version',
+                context=True, numlines=3
+            )
+        elif diff_format == 'inline':
+            diff_output = self._build_inline_diff(old_lines, new_lines)
+        else:
+            diff_lines = list(difflib.unified_diff(
+                old_lines, new_lines,
+                fromfile='Previous Version', tofile='Current Version',
+                n=3
+            ))
+            diff_output = ''.join(diff_lines)
+
+        return {
+            "diff": diff_output,
+            "format": diff_format,
+            "text_changed": text_changed,
+            "old_modified": old_version.get("last_modified", ""),
+            "new_modified": new_version.get("last_modified", ""),
+        }
+
+    def _build_inline_diff(self, old_lines: list, new_lines: list) -> list:
+        """Build an inline diff with character-level highlighting.
+
+        Returns a list of line dicts: [{type: 'context'|'add'|'delete'|'header', html: str}, ...]
+        The html field contains pre-escaped text with <span> tags for character-level changes.
+        """
+        import difflib
+        from html import escape
+
+        # Get unified diff for line-level structure
+        diff_lines = list(difflib.unified_diff(old_lines, new_lines, n=3))
+
+        result = []
+        i = 0
+        while i < len(diff_lines):
+            line = diff_lines[i]
+
+            # Skip --- and +++ file headers
+            if line.startswith('--- ') or line.startswith('+++ '):
+                i += 1
+                continue
+
+            # Hunk header
+            if line.startswith('@@'):
+                result.append({'type': 'header', 'html': escape(line.rstrip('\n'))})
+                i += 1
+                continue
+
+            # Collect consecutive deletion lines
+            if line.startswith('-'):
+                del_lines = []
+                while i < len(diff_lines) and diff_lines[i].startswith('-'):
+                    del_lines.append(diff_lines[i][1:].rstrip('\n'))
+                    i += 1
+
+                # Collect consecutive addition lines that follow
+                add_lines = []
+                while i < len(diff_lines) and diff_lines[i].startswith('+'):
+                    add_lines.append(diff_lines[i][1:].rstrip('\n'))
+                    i += 1
+
+                # Pair up del/add lines for character-level diff
+                max_pairs = max(len(del_lines), len(add_lines))
+                for j in range(max_pairs):
+                    if j < len(del_lines) and j < len(add_lines):
+                        # Both exist — do character-level diff
+                        del_html = self._char_highlight(del_lines[j], add_lines[j], 'del')
+                        add_html = self._char_highlight(del_lines[j], add_lines[j], 'add')
+                        result.append({'type': 'delete', 'html': del_html})
+                        result.append({'type': 'add', 'html': add_html})
+                    elif j < len(del_lines):
+                        # Only deletion (no paired addition)
+                        result.append({'type': 'delete', 'html': '<span class="diff-char-del">' + escape(del_lines[j]) + '</span>'})
+                    else:
+                        # Only addition (no paired deletion)
+                        result.append({'type': 'add', 'html': '<span class="diff-char-add">' + escape(add_lines[j]) + '</span>'})
+                continue
+
+            # Addition lines without preceding deletions
+            if line.startswith('+'):
+                add_text = line[1:].rstrip('\n')
+                result.append({'type': 'add', 'html': '<span class="diff-char-add">' + escape(add_text) + '</span>'})
+                i += 1
+                continue
+
+            # Context line (starts with ' ')
+            ctx_text = line[1:].rstrip('\n') if line.startswith(' ') else line.rstrip('\n')
+            result.append({'type': 'context', 'html': escape(ctx_text)})
+            i += 1
+
+        return result
+
+    def _char_highlight(self, old_text: str, new_text: str, mode: str) -> str:
+        """Generate HTML with character-level highlighting for a single line pair.
+
+        Args:
+            old_text: The old (deleted) line text
+            new_text: The new (added) line text
+            mode: 'del' to highlight what was removed, 'add' to highlight what was added
+
+        Returns:
+            HTML string with <span> tags marking changed characters
+        """
+        import difflib
+        from html import escape
+
+        sm = difflib.SequenceMatcher(None, old_text, new_text)
+        parts = []
+
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == 'equal':
+                # Same text in both — show as-is
+                if mode == 'del':
+                    parts.append(escape(old_text[i1:i2]))
+                else:
+                    parts.append(escape(new_text[j1:j2]))
+            elif op == 'delete':
+                if mode == 'del':
+                    parts.append('<span class="diff-char-del">' + escape(old_text[i1:i2]) + '</span>')
+                # In 'add' mode, deleted chars don't appear
+            elif op == 'insert':
+                if mode == 'add':
+                    parts.append('<span class="diff-char-add">' + escape(new_text[j1:j2]) + '</span>')
+                # In 'del' mode, inserted chars don't appear
+            elif op == 'replace':
+                if mode == 'del':
+                    parts.append('<span class="diff-char-del">' + escape(old_text[i1:i2]) + '</span>')
+                else:
+                    parts.append('<span class="diff-char-add">' + escape(new_text[j1:j2]) + '</span>')
+
+        return ''.join(parts)

@@ -1,7 +1,7 @@
 .PHONY: build install logs deploy build-tw
 
 # Build, install and show logs
-deploy: build-apk install logs
+deploy-apk: build-apk install logs
 
 # rm -rf src/app/data/*
 clean:
@@ -53,10 +53,12 @@ run-clean: clean-all build-tw build-react
 run:
 	python src/main.py
 
-clean-all: clean clean-s3
+clean-all: clean clean-s3 clean-local-test
 
 # Delete all objects from S3 bucket
 clean-s3:
 	@echo "Deleting all objects from S3 bucket tiddlywiki-pywebview..."
 	aws s3 rm s3://tiddlywiki-pywebview --recursive --profile yashwinkanchan-dev
 
+clean-local-test:
+	rm -rf testwiki/s3tiddlers/*

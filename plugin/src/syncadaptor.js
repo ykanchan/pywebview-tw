@@ -351,6 +351,39 @@ PyWebViewSyncAdaptor.prototype.compareTiddlerVersions = function (title, version
 };
 
 /**
+ * Get a text diff between two versions of a tiddler
+ * @param {string} title - Tiddler title
+ * @param {string} versionIdOld - S3 VersionId of older version
+ * @param {string} versionIdNew - S3 VersionId of newer version
+ * @param {string} format - 'unified' or 'html'
+ * @returns {Promise<Object>} Diff result with 'diff', 'format', 'text_changed'
+ */
+PyWebViewSyncAdaptor.prototype.diffTiddlerVersions = function (title, versionIdOld, versionIdNew, format) {
+    var self = this;
+
+    if (!this.isReady()) {
+        return Promise.reject("PyWebView API not available");
+    }
+
+    if (typeof pywebview.api.diff_tiddler_versions !== "function") {
+        return Promise.reject("diff_tiddler_versions API not available");
+    }
+
+    return pywebview.api.diff_tiddler_versions(title, versionIdOld, versionIdNew, format || 'unified')
+        .then(function (result) {
+            if (result.error) {
+                throw new Error(result.error);
+            }
+            self.logger.log("Diffed versions for:", title, "format:", format);
+            return result;
+        })
+        .catch(function (err) {
+            self.logger.log("Error diffing versions for:", title, err);
+            throw err;
+        });
+};
+
+/**
  * Restore a tiddler to a specific version from S3
  * @param {string} title - Tiddler title (may be phantom tiddler)
  * @param {string} versionId - S3 VersionId to restore from
@@ -420,63 +453,14 @@ if ($tw.browser) {
         return false;
     });
 
-    // Listen for conflict dashboard message
-    $tw.rootWidget.addEventListener("tm-show-conflict-dashboard", function(event) {
-        var conflictDashboard = require("$:/plugins/ykanchan/TWikiAppPlugin/conflict-dashboard-modal.js");
-        conflictDashboard.showConflictDashboard();
-        return false;
-    });
-
     // Listen for sync-notification custom event from Python
     document.addEventListener("sync-notification", function(event) {
         var notification = event.detail;
         if (notification) {
             var notificationHandler = require("$:/plugins/ykanchan/TWikiAppPlugin/conflict-notifications.js");
-            notificationHandler.showToast(notification);
+            // Use longer duration for overwrite notifications
+            var duration = notification.type === "overwrite" ? 8000 : undefined;
+            notificationHandler.showToast(notification, duration);
         }
-    });
-
-    // Listen for conflict resolution: keep local version
-    $tw.rootWidget.addEventListener("tm-resolve-conflict-keep-local", function(event) {
-        var conflictTitle = event.conflict;
-        var originalTitle = event.original;
-
-        if (!conflictTitle || !originalTitle) {
-            console.error("[SyncAdaptor] Missing conflict or original title for tm-resolve-conflict-keep-local");
-            return false;
-        }
-
-        var conflictTiddler = $tw.wiki.getTiddler(conflictTitle);
-        if (!conflictTiddler) {
-            console.error("[SyncAdaptor] Conflict tiddler not found:", conflictTitle);
-            return false;
-        }
-
-        // Copy conflict content to original (excluding conflict metadata)
-        var newFields = {};
-        Object.keys(conflictTiddler.fields).forEach(function(key) {
-            if (!key.startsWith("conflict-") && key !== "title") {
-                newFields[key] = conflictTiddler.fields[key];
-            }
-        });
-        newFields.title = originalTitle;
-
-        // Remove $:/tags/SyncConflict from tags
-        if (newFields.tags) {
-            var tags = $tw.utils.parseStringArray(newFields.tags);
-            tags = tags.filter(function(t) {
-                return t !== "$:/tags/SyncConflict";
-            });
-            newFields.tags = tags;
-        }
-
-        // Add tiddler (this will trigger sync to S3)
-        $tw.wiki.addTiddler(new $tw.Tiddler(newFields));
-
-        // Delete the conflict tiddler
-        $tw.wiki.deleteTiddler(conflictTitle);
-
-        console.log("[SyncAdaptor] Resolved conflict - kept local:", originalTitle);
-        return false;
     });
 }

@@ -45,7 +45,7 @@ function initContainer() {
  */
 function getIcon(type) {
     switch (type) {
-        case "conflict":
+        case "overwrite":
             return "\u26A0"; // Warning sign
         case "undelete":
             return "\u21B6"; // Undo arrow
@@ -65,8 +65,8 @@ function getIcon(type) {
  */
 function getTypeClass(type) {
     switch (type) {
-        case "conflict":
-            return "sync-toast-warning";
+        case "overwrite":
+            return "sync-toast-overwrite";
         case "error":
             return "sync-toast-error";
         case "undelete":
@@ -127,20 +127,6 @@ function showToast(notification, duration) {
     };
     toast.appendChild(closeBtn);
 
-    // Click to view details (for conflicts)
-    if (notification.type === "conflict") {
-        toast.style.cursor = "pointer";
-        toast.onclick = function (e) {
-            if (e.target !== closeBtn) {
-                // Navigate to conflict dashboard
-                $tw.rootWidget.dispatchEvent({
-                    type: "tm-show-conflict-dashboard"
-                });
-                dismissToast(toast, notification.id);
-            }
-        };
-    }
-
     // Add to container
     container.appendChild(toast);
     activeToasts.push(toast);
@@ -192,14 +178,6 @@ function dismissToast(toast, notificationId) {
             activeToasts.splice(index, 1);
         }
     }, 300);
-
-    // Acknowledge notification in backend
-    if (notificationId && typeof pywebview !== "undefined" && pywebview.api) {
-        pywebview.api.acknowledge_notification(notificationId)
-            .catch(function (err) {
-                console.error("[ConflictNotifications] Error acknowledging notification:", err);
-            });
-    }
 }
 
 /**
@@ -212,14 +190,6 @@ function dismissAllToasts() {
         }
     });
     activeToasts = [];
-
-    // Acknowledge all in backend
-    if (typeof pywebview !== "undefined" && pywebview.api && pywebview.api.acknowledge_all_notifications) {
-        pywebview.api.acknowledge_all_notifications()
-            .catch(function (err) {
-                console.error("[ConflictNotifications] Error acknowledging all notifications:", err);
-            });
-    }
 }
 
 // Export functions

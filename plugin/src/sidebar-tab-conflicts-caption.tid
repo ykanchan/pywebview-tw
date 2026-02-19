@@ -1,9 +1,0 @@
-title: $:/plugins/ykanchan/TWikiAppPlugin/ui/SideBar/Conflicts/Caption
-
-\define conflict-badge()
-<$list filter="[tag[$:/tags/SyncConflict]count[]!match[0]]" variable="count">
-<span class="tc-sidebar-conflict-badge"><<count>></span>
-</$list>
-\end
-
-Conflicts <<conflict-badge>>

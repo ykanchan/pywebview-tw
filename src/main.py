@@ -192,8 +192,19 @@ class WikiWindowAPI:
                 since_timestamp, current_tiddlers
             )
 
-            # Include S3 sync stats if available
+            # Merge S3-pulled titles into modifications/deletions
+            # (timestamp-based query may miss them if their 'modified' field is older)
             if s3_sync_result:
+                existing_mods = set(result.get('modifications', []))
+                for title in s3_sync_result.get('downloaded_titles', []):
+                    if title not in existing_mods:
+                        result['modifications'].append(title)
+
+                existing_dels = set(result.get('deletions', []))
+                for title in s3_sync_result.get('deleted_titles', []):
+                    if title not in existing_dels:
+                        result['deletions'].append(title)
+
                 result['s3_sync'] = s3_sync_result
 
             return result
@@ -241,8 +252,9 @@ class WikiWindowAPI:
         try:
             print(f"[WikiWindowAPI] put_tiddler called: {title}")
 
-            # Store the tiddler - pass JSON string directly
-            result = self._tiddler_store.put_tiddler(title, tiddler_json)
+            # Sync history tiddler is local-only — skip sync callback
+            source = 'conflict' if title == '$:/SyncOverwriteLog' else 'tiddlywiki'
+            result = self._tiddler_store.put_tiddler(title, tiddler_json, source=source)
 
             return result
         except Exception as e:
@@ -263,7 +275,10 @@ class WikiWindowAPI:
         """
         try:
             print(f"[WikiWindowAPI] delete_tiddler called: {title}")
-            deleted = self._tiddler_store.delete_tiddler(title)
+
+            # Sync history tiddler is local-only — skip sync callback
+            source = 'conflict' if title == '$:/SyncOverwriteLog' else 'tiddlywiki'
+            deleted = self._tiddler_store.delete_tiddler(title, source=source)
 
             if deleted:
                 print(f"[WikiWindowAPI] Deleted tiddler: {title}")
@@ -333,8 +348,47 @@ class WikiWindowAPI:
         if self._sync_coordinator:
             print(f"[WikiWindowAPI] Queuing S3 push for: {title}")
             self._sync_coordinator.queue_push(title, event, data)
+
+            # If an overwrite was logged, push the log tiddler to TiddlyWiki immediately
+            if self._sync_coordinator._overwrite_log_dirty:
+                self._inject_tiddler_to_tiddlywiki('$:/SyncOverwriteLog')
+                self._sync_coordinator._overwrite_log_dirty = False
         else:
             print(f"[WikiWindowAPI] No sync coordinator - S3 sync not enabled")
+
+    def _inject_tiddler_to_tiddlywiki(self, title: str):
+        """Push a tiddler from SQLite directly into TiddlyWiki via evaluate_js.
+
+        Used for local-only tiddlers (like $:/SyncOverwriteLog) that need to
+        appear in the UI immediately but are filtered from get_updated_tiddlers.
+
+        Args:
+            title: Tiddler title to inject
+        """
+        if not self._window:
+            return
+
+        try:
+            tiddler_json = self._tiddler_store.get_tiddler(title)
+            if not tiddler_json:
+                return
+
+            # Escape for JS embedding
+            import json
+            escaped = json.dumps(tiddler_json)
+
+            js_code = f"""
+            (function() {{
+                if (window.$tw && $tw.wiki) {{
+                    var data = JSON.parse({escaped});
+                    $tw.wiki.addTiddler(new $tw.Tiddler(data));
+                    console.log('[PyWebView] Injected tiddler: {title}');
+                }}
+            }})();
+            """
+            self._window.evaluate_js(js_code)
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error injecting tiddler {title}: {e}")
 
     def _push_status_to_tiddlywiki(self, status: dict):
         """Push sync status update to TiddlyWiki via evaluate_js.
@@ -372,7 +426,6 @@ class WikiWindowAPI:
             }})();
             """
             self._window.evaluate_js(js_code)
-            print(f"[WikiWindowAPI] Pushed sync status to TiddlyWiki")
         except Exception as e:
             print(f"[WikiWindowAPI] Error pushing status to TiddlyWiki: {e}")
 
@@ -615,6 +668,39 @@ class WikiWindowAPI:
             traceback.print_exc()
             return {"error": str(e)}
 
+    def diff_tiddler_versions(
+        self, title: str, version_id_old: str, version_id_new: str, diff_format: str = 'unified'
+    ) -> dict:
+        """Generate a text diff between two versions of a tiddler.
+
+        Args:
+            title: Tiddler title
+            version_id_old: VersionId of older version
+            version_id_new: VersionId of newer version
+            diff_format: 'unified' or 'html'
+
+        Returns:
+            dict with diff results or error
+        """
+        if not self._s3_manager:
+            return {"error": "S3 sync not enabled"}
+
+        try:
+            title_hash = self._s3_manager.title_to_hash(title)
+            result = self._s3_manager.diff_tiddler_versions(
+                self.wiki_id, title_hash, version_id_old, version_id_new, diff_format
+            )
+
+            if not result:
+                return {"error": "One or both versions not found"}
+
+            return result
+
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error diffing versions for {title}: {e}")
+            import traceback
+            traceback.print_exc()
+            return {"error": str(e)}
 
 
 class MultiWikiApp:
