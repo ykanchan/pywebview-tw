@@ -5,6 +5,7 @@ __version__ = "2.0.0"
 import webview
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -26,9 +27,6 @@ from api.s3_sync_manager import (
 from api.sync_coordinator import SyncCoordinator
 
 ###
-import os
-import sys
-
 framework_path = os.path.join(
     sys._MEIPASS if hasattr(sys, "_MEIPASS") else ".", "Frameworks"
 )
@@ -42,8 +40,9 @@ class WikiWindowAPI:
     def __init__(
         self,
         wiki_id: str,
-        wiki_path: str,
+        wiki_dir: str,
         wiki_manager: WikiManager,
+        window_manager: WindowManager,
         s3_manager: Optional[S3SyncManager] = None,
         credential_manager: Optional[CredentialManager] = None,
     ):
@@ -51,22 +50,33 @@ class WikiWindowAPI:
 
         Args:
             wiki_id: UUID of the wiki
-            wiki_path: Path to the wiki file
+            wiki_dir: Path to the wikis directory
             wiki_manager: WikiManager instance for operations
+            window_manager: WindowManager instance for rebake/reload
             s3_manager: Optional S3SyncManager for cloud sync
             credential_manager: Optional CredentialManager for S3 config
         """
         self.wiki_id = wiki_id
-        self.wiki_path = wiki_path
         self.wiki_manager = wiki_manager
+        self._window_manager = window_manager
         self._s3_manager = s3_manager
         self._credential_manager = credential_manager
         self._window = None  # Will be set after window creation
 
         # Initialize TiddlerStore for this wiki (private to avoid PyWebView serialization issues)
-        wiki_dir = Path(wiki_path).parent
-        self._tiddler_store = TiddlerStore(wiki_id, wiki_dir)
+        self._tiddler_store = TiddlerStore(wiki_id, Path(wiki_dir))
         print(f"[WikiWindowAPI] Initialized TiddlerStore for wiki {wiki_id}")
+
+        # Debounced rebake state — triggered when plugin/theme/rawmarkup tiddlers change
+        self._rebake_timer: Optional[threading.Timer] = None
+        self._rebake_lock = threading.Lock()
+        self._bake_ready = threading.Event()
+        self._bake_ready.set()  # No bake in progress initially
+
+        # Register tiddler change callback (for plugin rebake + S3 sync)
+        self._tiddler_store.register_sync_callback(
+            self._on_tiddler_change, events=["put", "delete"]
+        )
 
         # Initialize SyncCoordinator if S3 is enabled for this wiki
         self._sync_coordinator: Optional[SyncCoordinator] = None
@@ -103,7 +113,9 @@ class WikiWindowAPI:
     def save(self, payload: dict) -> str:
         """Save wiki content for this specific wiki (full HTML save).
 
-        This is used by the saver plugin for full HTML exports.
+        Uploads to S3 if enabled. Does NOT update the HTML cache —
+        only the hidden boot baking process should populate it, because
+        the save HTML may not reflect pending plugin changes that need a reload.
 
         Args:
             payload: Dictionary with 'text' (HTML content)
@@ -119,11 +131,6 @@ class WikiWindowAPI:
                 raise ValueError("No content to save")
 
             print(f"[WikiWindowAPI] Content length: {len(html_content)} bytes")
-            print(f"[WikiWindowAPI] Saving to: {self.wiki_path}")
-
-            # Write the content to the file
-            with open(self.wiki_path, "w", encoding="utf-8") as f:
-                f.write(html_content)
 
             # Record the HTML save timestamp for smart first-sync
             self._tiddler_store.record_html_save()
@@ -135,7 +142,6 @@ class WikiWindowAPI:
                     self._s3_manager.upload_wiki_html(self.wiki_id, html_content)
                     print(f"[WikiWindowAPI] HTML uploaded to S3 successfully")
                 except Exception as s3_error:
-                    # Log but don't fail the save if S3 upload fails
                     print(
                         f"[WikiWindowAPI] S3 HTML upload failed (non-fatal): {s3_error}"
                     )
@@ -185,6 +191,7 @@ class WikiWindowAPI:
                     # Log error but continue - return local changes anyway
                     print(f"[WikiWindowAPI] S3 sync error (continuing with local): {e}")
                     import traceback
+
                     traceback.print_exc()
 
             # Get SQLite changes (includes any S3-pulled changes)
@@ -195,17 +202,17 @@ class WikiWindowAPI:
             # Merge S3-pulled titles into modifications/deletions
             # (timestamp-based query may miss them if their 'modified' field is older)
             if s3_sync_result:
-                existing_mods = set(result.get('modifications', []))
-                for title in s3_sync_result.get('downloaded_titles', []):
+                existing_mods = set(result.get("modifications", []))
+                for title in s3_sync_result.get("downloaded_titles", []):
                     if title not in existing_mods:
-                        result['modifications'].append(title)
+                        result["modifications"].append(title)
 
-                existing_dels = set(result.get('deletions', []))
-                for title in s3_sync_result.get('deleted_titles', []):
+                existing_dels = set(result.get("deletions", []))
+                for title in s3_sync_result.get("deleted_titles", []):
                     if title not in existing_dels:
-                        result['deletions'].append(title)
+                        result["deletions"].append(title)
 
-                result['s3_sync'] = s3_sync_result
+                result["s3_sync"] = s3_sync_result
 
             return result
         except Exception as e:
@@ -253,7 +260,7 @@ class WikiWindowAPI:
             print(f"[WikiWindowAPI] put_tiddler called: {title}")
 
             # Sync history tiddler is local-only — skip sync callback
-            source = 'conflict' if title == '$:/SyncOverwriteLog' else 'tiddlywiki'
+            source = "conflict" if title == "$:/SyncOverwriteLog" else "tiddlywiki"
             result = self._tiddler_store.put_tiddler(title, tiddler_json, source=source)
 
             return result
@@ -277,7 +284,7 @@ class WikiWindowAPI:
             print(f"[WikiWindowAPI] delete_tiddler called: {title}")
 
             # Sync history tiddler is local-only — skip sync callback
-            source = 'conflict' if title == '$:/SyncOverwriteLog' else 'tiddlywiki'
+            source = "conflict" if title == "$:/SyncOverwriteLog" else "tiddlywiki"
             deleted = self._tiddler_store.delete_tiddler(title, source=source)
 
             if deleted:
@@ -328,14 +335,8 @@ class WikiWindowAPI:
         )
         print(f"[WikiWindowAPI] SyncCoordinator created (driven by TiddlyWiki syncer)")
 
-        # Register for tiddler changes (for immediate push on save)
-        self._tiddler_store.register_sync_callback(
-            self._on_tiddler_change, events=["put", "delete"]
-        )
-        print(f"[WikiWindowAPI] Sync callback registered for immediate push")
-
     def _on_tiddler_change(self, event: str, title: str, data: Optional[str] = None):
-        """Handle tiddler change events for S3 sync.
+        """Handle tiddler change events for S3 sync and plugin rebake.
 
         Args:
             event: 'put' or 'delete'
@@ -351,10 +352,84 @@ class WikiWindowAPI:
 
             # If an overwrite was logged, push the log tiddler to TiddlyWiki immediately
             if self._sync_coordinator._overwrite_log_dirty:
-                self._inject_tiddler_to_tiddlywiki('$:/SyncOverwriteLog')
+                self._inject_tiddler_to_tiddlywiki("$:/SyncOverwriteLog")
                 self._sync_coordinator._overwrite_log_dirty = False
         else:
             print(f"[WikiWindowAPI] No sync coordinator - S3 sync not enabled")
+
+        # Check if this is a plugin/theme/rawmarkup change → schedule rebake
+        is_plugin = False
+        if event == "put" and data:
+            try:
+                import json
+
+                parsed = json.loads(data)
+                is_plugin = (
+                    parsed.get("plugin-type")
+                    or "$:/tags/RawMarkup" in (parsed.get("tags") or "")
+                    or title.startswith("$:/themes/")
+                )
+            except (json.JSONDecodeError, Exception):
+                pass
+        elif event == "delete":
+            is_plugin = title.startswith("$:/plugins/") or title.startswith(
+                "$:/themes/"
+            )
+
+        if is_plugin:
+            print(f"[WikiWindowAPI] Plugin tiddler changed, scheduling rebake: {title}")
+            self._schedule_rebake()
+
+    # =========================================================================
+    # Debounced Rebake — auto-rebuild HTML when plugins change
+    # =========================================================================
+
+    def _schedule_rebake(self):
+        """Schedule a debounced rebake (3s after last plugin change)."""
+        self._bake_ready.clear()
+        if self._rebake_timer:
+            self._rebake_timer.cancel()
+        self._rebake_timer = threading.Timer(3.0, self._do_rebake)
+        self._rebake_timer.daemon = True
+        self._rebake_timer.start()
+        print(f"[WikiWindowAPI] Rebake scheduled (3s debounce)")
+
+    def _do_rebake(self):
+        """Run hidden boot bake and reload the wiki window."""
+        with self._rebake_lock:
+            try:
+                print(f"[WikiWindowAPI] Rebake starting for wiki {self.wiki_id}")
+
+                # Gather plugin tiddlers for baking
+                tiddlers = self._tiddler_store.get_all_tiddlers_as_list()
+                plugin_tiddlers = [
+                    t
+                    for t in tiddlers
+                    if t.get("plugin-type")
+                    or "$:/tags/RawMarkup" in (t.get("tags") or "")
+                    or (t.get("title") or "").startswith("$:/themes/")
+                ]
+
+                plugin_hash = self._tiddler_store.compute_plugin_hash()
+
+                baked_html = self._window_manager.bake_wiki_html(
+                    plugin_tiddlers=plugin_tiddlers,
+                    tiddler_store=self._tiddler_store,
+                    plugin_hash=plugin_hash,
+                )
+
+                print(
+                    f"[WikiWindowAPI] Rebake complete ({len(baked_html)} bytes), updating temp file"
+                )
+                self._window_manager.update_wiki_temp_file(self.wiki_id, baked_html)
+
+            except Exception as e:
+                print(f"[WikiWindowAPI] Rebake failed: {e}")
+                import traceback
+
+                traceback.print_exc()
+            finally:
+                self._bake_ready.set()
 
     def _inject_tiddler_to_tiddlywiki(self, title: str):
         """Push a tiddler from SQLite directly into TiddlyWiki via evaluate_js.
@@ -375,6 +450,7 @@ class WikiWindowAPI:
 
             # Escape for JS embedding
             import json
+
             escaped = json.dumps(tiddler_json)
 
             js_code = f"""
@@ -458,7 +534,9 @@ class WikiWindowAPI:
             }})();
             """
             self._window.evaluate_js(js_code)
-            print(f"[WikiWindowAPI] Pushed notification to TiddlyWiki: {notification['type']}")
+            print(
+                f"[WikiWindowAPI] Pushed notification to TiddlyWiki: {notification['type']}"
+            )
         except Exception as e:
             print(f"[WikiWindowAPI] Error pushing notification to TiddlyWiki: {e}")
 
@@ -512,7 +590,9 @@ class WikiWindowAPI:
 
         try:
             # Escape the message for JavaScript
-            escaped_message = message.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
+            escaped_message = (
+                message.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
+            )
             js_code = f"""
             (function() {{
                 if (window.$tw && $tw.syncer && $tw.syncer.logger) {{
@@ -669,7 +749,11 @@ class WikiWindowAPI:
             return {"error": str(e)}
 
     def diff_tiddler_versions(
-        self, title: str, version_id_old: str, version_id_new: str, diff_format: str = 'unified'
+        self,
+        title: str,
+        version_id_old: str,
+        version_id_new: str,
+        diff_format: str = "unified",
     ) -> dict:
         """Generate a text diff between two versions of a tiddler.
 
@@ -699,6 +783,7 @@ class WikiWindowAPI:
         except Exception as e:
             print(f"[WikiWindowAPI] Error diffing versions for {title}: {e}")
             import traceback
+
             traceback.print_exc()
             return {"error": str(e)}
 
@@ -717,7 +802,18 @@ class MultiWikiApp:
 
         # Initialize managers
         self.wiki_manager = WikiManager(self._base_path_str)
-        self.window_manager = WindowManager()
+
+        # Read base TiddlyWiki HTML template (keep original relative paths)
+        self._base_html = self.wiki_manager.get_base_html()
+
+        # Wikis directory — temp HTML files are written here so that
+        # relative paths like ../../assets/tiddlywikicore-5.3.8.js resolve correctly
+        self._wikis_dir = str((base_path / "app" / "data" / "wikis").resolve())
+
+        self.window_manager = WindowManager(
+            base_html=self._base_html,
+            wikis_dir=self._wikis_dir,
+        )
 
         # Track current wiki for save operations (used on mobile)
         self._current_wiki_id = None
@@ -804,17 +900,8 @@ class MultiWikiApp:
                 print(f"[API] Auto-enabling S3 sync for new wiki: {wiki_id}")
                 self._credential_manager.set_wiki_s3_enabled(wiki_id, True)
 
-                # Upload the HTML file to S3
-                try:
-                    wiki_path = self.wiki_manager.get_wiki_path(wiki_id)
-                    with open(wiki_path, "r", encoding="utf-8") as f:
-                        html_content = f.read()
-                    print(f"[API] Uploading HTML to S3 for new wiki: {wiki_id}")
-                    self._s3_manager.upload_wiki_html(wiki_id, html_content)
-                except Exception as e:
-                    print(f"[API] Failed to upload HTML for new wiki: {e}")
-
                 # Push registry to S3 so other devices can see the new wiki
+                # HTML upload deferred to first explicit save
                 print(f"[API] Pushing registry to S3 after wiki creation")
                 self.sync_registry_push()
 
@@ -888,127 +975,74 @@ class MultiWikiApp:
     def open_wiki(self, wiki_id: str) -> dict:
         """Open a wiki in a new window (desktop) or navigate to it (mobile).
 
+        Uses SQLite-cached HTML with hidden-window baking on cache miss.
+
         Args:
             wiki_id: UUID of the wiki to open
 
         Returns:
-            dict: Status information with wiki_url for mobile navigation
+            dict: Status information
         """
         try:
             print(f"[API] open_wiki called: wiki_id='{wiki_id}'")
             wiki = self.wiki_manager.get_wiki(wiki_id)
-            wiki_path = self.wiki_manager.get_wiki_path(wiki_id)
-            print(f"[API] Wiki path: {wiki_path}")
-            print(f"[API] Wiki path exists: {wiki_path.exists()}")
 
             # Update last opened timestamp
             self.wiki_manager.update_last_opened(wiki_id)
 
-            # Check if we're on Android (mobile)
-            # Use multiple detection methods for reliability:
-            # 1. Check sys.platform (Python-for-Android reports 'linux' but we check env vars)
-            # 2. Check for Android-specific environment variables set by Python-for-Android
+            # Get baked wiki HTML (from cache or via hidden boot)
+            wiki_html = self._get_or_bake_wiki_html(wiki_id)
+
+            # Detect platform
             is_android_env = (
                 os.environ.get("ANDROID_ARGUMENT") is not None
                 or os.environ.get("ANDROID_PRIVATE") is not None
                 or os.environ.get("ANDROID_ROOT") is not None
             )
-
-            # sys.platform on Android is 'linux', but we need env vars to confirm it's Android
             is_mobile = is_android_env
 
-            if is_mobile:
-                print(f"[API] Platform detection: Android detected (env vars present)")
-            else:
-                print(f"[API] Platform detection: Desktop platform")
-                print(f"[API] sys.platform = {sys.platform}")
+            wikis_dir = str(self.wiki_manager._get_wikis_dir())
 
             if is_mobile:
-                # On mobile, we navigate the main window to the wiki
-                # We use PyWebView's load_url to ensure the API is properly injected
-                print(f"[API] Mobile platform detected, navigating main window")
-
-                # Set the current wiki ID for save operations
+                print(f"[API] Mobile platform detected")
                 self._current_wiki_id = wiki_id
-                print(f"[API] Set current wiki ID to: {wiki_id}")
 
-                # Create WikiWindowAPI for this wiki (stores tiddler_store for sync)
-                abs_wiki_path = wiki_path.resolve()
-                print(f"[API] Absolute wiki path: {abs_wiki_path}")
-
-                # Store the wiki API as a mobile-specific instance
-                # This will be used for tiddler operations on mobile
                 self._mobile_wiki_api = WikiWindowAPI(
                     wiki_id,
-                    str(abs_wiki_path),
+                    wikis_dir,
                     self.wiki_manager,
+                    self.window_manager,
                     s3_manager=self._s3_manager if self._s3_unlocked else None,
                     credential_manager=self._credential_manager,
                 )
 
-                # Navigate the main window to the wiki
-                # PyWebView HTTP server root is app/, wikis are in app/data/wikis/
-                wiki_filename = wiki["filename"]
-                wiki_url = f"data/wikis/{wiki_filename}"
-                print(f"[API] Wiki URL (relative to app/): {wiki_url}")
-
-                # Use load_url to navigate - this ensures API injection
-                if self.window_manager.main_window:
-                    print(f"[API] Loading wiki URL in main window...")
-
-                    # Register a one-time loaded event to inject tiddlers
-                    def on_wiki_loaded():
-                        print(f"[API] Wiki page loaded, injecting tiddlers...")
-                        self.window_manager._inject_tiddlers_and_boot(
-                            self.window_manager.main_window, self._mobile_wiki_api
-                        )
-                        # Remove this handler after it fires
-                        try:
-                            self.window_manager.main_window.events.loaded -= (
-                                on_wiki_loaded
-                            )
-                        except:
-                            pass
-
-                    self.window_manager.main_window.events.loaded += on_wiki_loaded
-
-                    self.window_manager.main_window.load_url(wiki_url)
-                    print(f"[API] Wiki loaded via load_url()")
-                else:
-                    print(f"[API] ERROR: No main window available")
+                self.window_manager.load_wiki_html_in_window(
+                    self.window_manager.main_window,
+                    wiki_html,
+                    js_api=self._mobile_wiki_api,
+                )
 
                 return {
                     "status": "success",
                     "wiki_id": wiki_id,
-                    "wiki_url": wiki_url,
                     "wiki_name": wiki["name"],
                     "is_mobile": True,
-                    "navigated": True,  # Indicates Python already navigated
+                    "navigated": True,
                 }
             else:
-                # On desktop, create new window
-                print(
-                    f"[API] Desktop platform, creating window for wiki: {wiki['name']}"
-                )
-                # Convert to absolute path for desktop
-                abs_wiki_path = wiki_path.resolve()
-                print(f"[API] Absolute wiki path: {abs_wiki_path}")
+                print(f"[API] Desktop platform, creating window for: {wiki['name']}")
 
-                # Create a dedicated API instance for this wiki window
-                # Pass S3 components if configured and unlocked
-                print(
-                    f"[API] S3 status: unlocked={self._s3_unlocked}, s3_manager={self._s3_manager is not None}"
-                )
                 wiki_api = WikiWindowAPI(
                     wiki_id,
-                    str(abs_wiki_path),
+                    wikis_dir,
                     self.wiki_manager,
+                    self.window_manager,
                     s3_manager=self._s3_manager if self._s3_unlocked else None,
                     credential_manager=self._credential_manager,
                 )
 
                 self.window_manager.create_wiki_window(
-                    wiki_id, str(abs_wiki_path), wiki["name"], js_api=wiki_api
+                    wiki_id, wiki_html, wiki["name"], js_api=wiki_api
                 )
                 print(f"[API] Opened wiki: {wiki['name']} (ID: {wiki_id})")
                 return {"status": "success", "wiki_id": wiki_id, "is_mobile": False}
@@ -1020,51 +1054,98 @@ class MultiWikiApp:
             traceback.print_exc()
             raise
 
-    def save(self, payload: dict) -> str:
-        """Save wiki content.
+    def _get_or_bake_wiki_html(self, wiki_id: str) -> str:
+        """Get baked wiki HTML from cache or generate via hidden boot.
 
-        This is called by the TiddlyWiki saver plugin when the user saves changes.
-        The payload contains the full HTML content of the wiki.
+        HTML uses original relative paths (e.g. ../../assets/tiddlywikicore-5.3.8.js).
+        These resolve correctly because the HTML is written to a temp file
+        in the wikis directory and loaded via file URL.
 
         Args:
-            payload: Dictionary with 'text' (HTML content), 'action', 'timestamp'
+            wiki_id: UUID of the wiki
+
+        Returns:
+            str: Baked HTML content (relative paths intact)
+        """
+        wikis_dir = self.wiki_manager._get_wikis_dir()
+        store = TiddlerStore(wiki_id, wikis_dir)
+
+        try:
+            plugin_hash = store.compute_plugin_hash()
+            cached_html = store.get_cached_html(plugin_hash)
+
+            if cached_html:
+                print(
+                    f"[API] Cache hit for wiki {wiki_id} (hash={plugin_hash[:12] if plugin_hash else 'empty'})"
+                )
+                return cached_html
+
+            print(f"[API] Cache miss for wiki {wiki_id}, baking...")
+
+            # Get plugin tiddlers for baking
+            plugin_tiddlers = self._get_plugin_tiddlers_for_baking(store)
+
+            if not plugin_tiddlers and not plugin_hash:
+                # No plugins at all — use base HTML directly, cache it
+                print(f"[API] No plugins, using base HTML directly")
+                store.update_html_cache(self._base_html, plugin_hash)
+                return self._base_html
+
+            # Bake via hidden window
+            baked_html = self.window_manager.bake_wiki_html(
+                plugin_tiddlers=plugin_tiddlers,
+                tiddler_store=store,
+                plugin_hash=plugin_hash,
+            )
+
+            print(
+                f"[API] Baked and cached HTML for wiki {wiki_id} ({len(baked_html)} bytes)"
+            )
+
+            return baked_html
+
+        finally:
+            store.close()
+
+    def _get_plugin_tiddlers_for_baking(self, store: TiddlerStore) -> list:
+        """Get plugin/theme/rawmarkup tiddlers for hidden boot baking.
+
+        Args:
+            store: TiddlerStore instance
+
+        Returns:
+            list: List of tiddler dicts suitable for $tw.preloadTiddlers
+        """
+        tiddlers = store.get_all_tiddlers_as_list()
+        plugin_tiddlers = []
+
+        for t in tiddlers:
+            is_plugin = (
+                t.get("plugin-type")
+                or "$:/tags/RawMarkup" in (t.get("tags") or "")
+                or (t.get("title") or "").startswith("$:/themes/")
+            )
+            if is_plugin:
+                plugin_tiddlers.append(t)
+
+        print(f"[API] Found {len(plugin_tiddlers)} plugin tiddlers for baking")
+        return plugin_tiddlers
+
+    def save(self, payload: dict) -> str:
+        """Save wiki content (mobile proxy).
+
+        Delegates to the mobile WikiWindowAPI instance which stores
+        HTML in SQLite cache and uploads to S3.
+
+        Args:
+            payload: Dictionary with 'text' (HTML content)
 
         Returns:
             str: Success message
         """
-        try:
-            print(f"[API] save called")
-
-            # Get the HTML content
-            html_content = payload.get("text", "")
-            if not html_content:
-                raise ValueError("No content to save")
-
-            print(f"[API] Content length: {len(html_content)} bytes")
-
-            # Get the current wiki ID (set when wiki was opened)
-            if not self._current_wiki_id:
-                raise ValueError("No wiki is currently open")
-
-            print(f"[API] Saving to wiki ID: {self._current_wiki_id}")
-
-            # Get the wiki file path
-            wiki_path = self.wiki_manager.get_wiki_path(self._current_wiki_id)
-            print(f"[API] Wiki file path: {wiki_path}")
-
-            # Write the content to the file
-            with open(wiki_path, "w", encoding="utf-8") as f:
-                f.write(html_content)
-
-            print(f"[API] Save successful")
-            return "Save successful"
-
-        except Exception as e:
-            print(f"[API] Error saving: {e}")
-            import traceback
-
-            traceback.print_exc()
-            raise
+        if self._mobile_wiki_api:
+            return self._mobile_wiki_api.save(payload)
+        raise ValueError("No wiki is currently open")
 
     def get_platform(self) -> str:
         """Get the current platform.
@@ -1124,7 +1205,9 @@ class MultiWikiApp:
     ) -> dict:
         """Proxy to WikiWindowAPI.get_sync_audit_log for mobile."""
         if self._mobile_wiki_api:
-            return self._mobile_wiki_api.get_sync_audit_log(limit, offset, action_filter)
+            return self._mobile_wiki_api.get_sync_audit_log(
+                limit, offset, action_filter
+            )
         return {"error": "No wiki open"}
 
     def get_pending_notifications(self) -> dict:
@@ -1517,6 +1600,7 @@ def main():
     # Start the application with SSL enabled for Android compatibility
     # This uses HTTPS with a self-signed certificate, which Android accepts
     webview.start(on_loaded, debug=True, ssl=True)
+    # webview.start(on_loaded, ssl=True)
 
 
 if __name__ == "__main__":

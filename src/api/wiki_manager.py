@@ -2,7 +2,6 @@
 
 import os
 import json
-import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -80,30 +79,23 @@ class WikiManager:
         with open(self._metadata_file_str, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
 
-    def _generate_unique_filename(self):
-        """Generate unique filename for wiki.
+    def get_base_html(self) -> str:
+        """Read and return the base TiddlyWiki HTML template.
 
         Returns:
-            str: Unique filename with .html extension
+            str: HTML content of the base template.
+
+        Raises:
+            FileNotFoundError: If the base template doesn't exist.
         """
-        return f"wiki_{uuid.uuid4().hex[:8]}.html"
-
-    def _get_file_size(self, filepath):
-        """Get file size in bytes.
-
-        Args:
-            filepath: Path to file
-
-        Returns:
-            int: File size in bytes, 0 if file doesn't exist
-        """
-        try:
-            return os.path.getsize(filepath)
-        except OSError:
-            return 0
+        base_template = self._get_base_template()
+        if not base_template.exists():
+            raise FileNotFoundError(f"Base template not found: {base_template}")
+        with open(str(base_template), "r", encoding="utf-8") as f:
+            return f.read()
 
     def create_wiki(self, name: str, description: str = "") -> dict:
-        """Create a new wiki from base template.
+        """Create a new wiki (metadata only — no HTML file).
 
         Args:
             name: Name for the new wiki
@@ -111,51 +103,24 @@ class WikiManager:
 
         Returns:
             dict: Wiki metadata dictionary
-
-        Raises:
-            FileNotFoundError: If base template doesn't exist
-            Exception: If wiki creation fails
         """
-        base_template = self._get_base_template()
-        if not base_template.exists():
-            raise FileNotFoundError(f"Base template not found: {base_template}")
-
-        # Generate unique wiki data
         wiki_id = str(uuid.uuid4())
-        filename = self._generate_unique_filename()
-        wiki_path = self._get_wikis_dir() / filename
 
-        try:
-            # Copy base template to new wiki file
-            # Use copy() instead of copy2() to avoid permission issues on Android
-            # copy2() tries to preserve metadata which Android doesn't support
-            shutil.copy(base_template, wiki_path)
+        wiki_data = {
+            "id": wiki_id,
+            "name": name.strip(),
+            "description": description.strip(),
+            "created_at": datetime.utcnow().isoformat() + "Z",
+            "last_opened": None,
+        }
 
-            # Create wiki metadata
-            wiki_data = {
-                "id": wiki_id,
-                "name": name.strip(),
-                "description": description.strip(),
-                "filename": filename,
-                "created_at": datetime.utcnow().isoformat() + "Z",
-                "last_opened": None,
-                "file_size": self._get_file_size(wiki_path),
-            }
+        metadata = self._load_metadata()
+        metadata["wikis"].append(wiki_data)
+        metadata["settings"]["last_wiki_id"] += 1
+        self._save_metadata(metadata)
 
-            # Update metadata
-            metadata = self._load_metadata()
-            metadata["wikis"].append(wiki_data)
-            metadata["settings"]["last_wiki_id"] += 1
-            self._save_metadata(metadata)
-
-            return wiki_data
-
-        except Exception as e:
-            # Clean up on failure
-            if wiki_path.exists():
-                wiki_path.unlink()
-            # Don't delete the shared core JS file on wiki creation failure
-            raise Exception(f"Failed to create wiki: {str(e)}")
+        print(f"[WikiManager] Created wiki metadata: {wiki_id} ({name})")
+        return wiki_data
 
     def delete_wiki(self, wiki_id: str) -> bool:
         """Delete a wiki by ID.
@@ -174,7 +139,6 @@ class WikiManager:
         wiki_to_delete = None
         wiki_index = None
 
-        # Find wiki in metadata
         for i, wiki in enumerate(metadata["wikis"]):
             if wiki["id"] == wiki_id:
                 wiki_to_delete = wiki
@@ -185,18 +149,11 @@ class WikiManager:
             raise ValueError(f"Wiki not found: {wiki_id}")
 
         try:
-            # Delete wiki file
-            wiki_path = self._get_wikis_dir() / wiki_to_delete["filename"]
-            if wiki_path.exists():
-                wiki_path.unlink()
-
-            # Don't delete the shared TiddlyWiki core JS file (tiddlywikicore-5.3.8.js)
-            # It's shared across all wikis
-
-            # Delete tiddlers SQLite database if it exists
+            # Delete tiddlers SQLite database (contains tiddlers + html cache)
             tiddlers_db_path = self._get_wikis_dir() / f"{wiki_id}_tiddlers.db"
             if tiddlers_db_path.exists():
                 tiddlers_db_path.unlink()
+                print(f"[WikiManager] Deleted tiddlers DB: {wiki_id}")
 
             # Remove from metadata
             metadata["wikis"].pop(wiki_index)
@@ -208,20 +165,19 @@ class WikiManager:
             raise Exception(f"Failed to delete wiki: {str(e)}")
 
     def list_wikis(self) -> list:
-        """List all wikis with updated file sizes.
+        """List all wikis with SQLite DB sizes.
 
         Returns:
             list: List of wiki metadata dictionaries
         """
         metadata = self._load_metadata()
 
-        # Update file sizes
         for wiki in metadata["wikis"]:
-            wiki_path = self._get_wikis_dir() / wiki["filename"]
-            wiki["file_size"] = self._get_file_size(wiki_path)
-
-        # Save updated metadata
-        self._save_metadata(metadata)
+            db_path = self._get_wikis_dir() / f"{wiki['id']}_tiddlers.db"
+            try:
+                wiki["file_size"] = os.path.getsize(str(db_path))
+            except OSError:
+                wiki["file_size"] = 0
 
         return metadata["wikis"]
 
@@ -241,27 +197,14 @@ class WikiManager:
 
         for wiki in metadata["wikis"]:
             if wiki["id"] == wiki_id:
-                # Update file size
-                wiki_path = self._get_wikis_dir() / wiki["filename"]
-                wiki["file_size"] = self._get_file_size(wiki_path)
+                db_path = self._get_wikis_dir() / f"{wiki['id']}_tiddlers.db"
+                try:
+                    wiki["file_size"] = os.path.getsize(str(db_path))
+                except OSError:
+                    wiki["file_size"] = 0
                 return wiki
 
         raise ValueError(f"Wiki not found: {wiki_id}")
-
-    def get_wiki_path(self, wiki_id: str) -> Path:
-        """Get file path for wiki.
-
-        Args:
-            wiki_id: UUID of the wiki
-
-        Returns:
-            Path: Full path to wiki file
-
-        Raises:
-            ValueError: If wiki not found
-        """
-        wiki = self.get_wiki(wiki_id)
-        return self._get_wikis_dir() / wiki["filename"]
 
     def update_last_opened(self, wiki_id: str):
         """Update last opened timestamp for wiki.
@@ -318,7 +261,7 @@ class WikiManager:
         """Sync wiki registry from S3 to local.
 
         Merges remote wikis with local wikis. Remote wikis that don't exist
-        locally will be added (without the HTML file - just metadata).
+        locally will be added (metadata only).
         Local wikis take precedence for conflicts (same wiki_id).
 
         Args:
@@ -374,19 +317,15 @@ class WikiManager:
                 else:
                     result["unchanged"] += 1
             else:
-                # New wiki from S3 - add to local metadata
-                # Generate a filename for it (HTML will be created from template)
-                new_filename = self._generate_unique_filename()
+                # New wiki from S3 - add metadata only
                 new_wiki = {
                     "id": wiki_id,
                     "name": remote_wiki.get("name", "Untitled Wiki"),
                     "description": remote_wiki.get("description", ""),
-                    "filename": new_filename,
                     "created_at": remote_wiki.get("created_at", datetime.utcnow().isoformat() + "Z"),
                     "updated_at": remote_wiki.get("updated_at"),
                     "last_opened": None,
-                    "file_size": 0,
-                    "synced_from_s3": True  # Mark as needing HTML creation
+                    "synced_from_s3": True
                 }
                 local_metadata["wikis"].append(new_wiki)
                 result["added"] += 1
@@ -462,10 +401,10 @@ class WikiManager:
         }
 
     def create_wiki_from_s3(self, wiki_id: str, s3_manager: "S3SyncManager" = None) -> dict:
-        """Create a local wiki HTML file for a wiki synced from S3.
+        """Handle a wiki synced from S3.
 
-        This is called after sync_registry_from_s3 identifies new wikis.
-        Downloads the HTML file from S3 if available, otherwise falls back to template.
+        Downloads the HTML from S3 and stores it in the wiki's SQLite cache.
+        On next open, the cache will be used or regenerated via hidden boot.
 
         Args:
             wiki_id: UUID of the wiki
@@ -478,36 +417,28 @@ class WikiManager:
 
         for wiki in metadata["wikis"]:
             if wiki["id"] == wiki_id:
-                wiki_path = self._get_wikis_dir() / wiki["filename"]
+                # Try to download HTML from S3 and store in SQLite cache
+                if s3_manager:
+                    try:
+                        print(f"[WikiManager] Attempting to download HTML from S3 for wiki: {wiki_id}")
+                        result = s3_manager.download_wiki_html(wiki_id)
+                        if result and result.get("html_content"):
+                            from api.tiddler_store import TiddlerStore
+                            wiki_dir = self._get_wikis_dir()
+                            store = TiddlerStore(wiki_id, wiki_dir)
+                            # Use sentinel hash — next open will recompute and regenerate if needed
+                            store.update_html_cache(
+                                result["html_content"],
+                                plugin_hash="s3_downloaded"
+                            )
+                            store.close()
+                            print(f"[WikiManager] Stored S3 HTML in cache for: {wiki_id}")
+                    except Exception as e:
+                        print(f"[WikiManager] S3 HTML download failed (non-fatal): {e}")
 
-                # Create HTML file if it doesn't exist
-                if not wiki_path.exists():
-                    html_downloaded = False
-
-                    # Try to download HTML from S3 first
-                    if s3_manager:
-                        try:
-                            print(f"[WikiManager] Attempting to download HTML from S3 for wiki: {wiki_id}")
-                            result = s3_manager.download_wiki_html(wiki_id)
-                            if result and result.get("html_content"):
-                                with open(wiki_path, "w", encoding="utf-8") as f:
-                                    f.write(result["html_content"])
-                                html_downloaded = True
-                                print(f"[WikiManager] Downloaded HTML from S3 for wiki: {wiki_id}")
-                        except Exception as e:
-                            print(f"[WikiManager] Failed to download HTML from S3: {e}")
-
-                    # Fall back to template if S3 download failed
-                    if not html_downloaded:
-                        base_template = self._get_base_template()
-                        if base_template.exists():
-                            shutil.copy(base_template, wiki_path)
-                            print(f"[WikiManager] Created HTML from template for S3 wiki: {wiki_id}")
-
-                    wiki["file_size"] = self._get_file_size(wiki_path)
-                    wiki.pop("synced_from_s3", None)  # Remove the marker
-                    self._save_metadata(metadata)
-
+                # Remove S3 marker flag
+                wiki.pop("synced_from_s3", None)
+                self._save_metadata(metadata)
                 return wiki
 
         raise ValueError(f"Wiki not found in create_wiki_from_s3: {wiki_id}")

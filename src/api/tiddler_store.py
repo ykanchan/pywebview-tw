@@ -156,6 +156,18 @@ class TiddlerStore:
                 """
             )
 
+            # Cache for baked wiki HTML (singleton row via CHECK constraint)
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS wiki_html_cache (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    html TEXT NOT NULL,
+                    plugin_hash TEXT NOT NULL,
+                    generated_at TEXT NOT NULL
+                )
+                """
+            )
+
             self.db_conn.commit()
             print(f"[TiddlerStore] Initialized SQLite DB for wiki {self.wiki_id}")
 
@@ -248,6 +260,20 @@ class TiddlerStore:
 
             print(f"[TiddlerStore] Saved tiddler: {title} (source: {source})")
 
+        # Auto-invalidate HTML cache when a plugin/theme/rawmarkup tiddler is saved
+        try:
+            parsed = json.loads(tiddler_json)
+            is_plugin_tiddler = (
+                parsed.get("plugin-type")
+                or "$:/tags/RawMarkup" in (parsed.get("tags") or "")
+                or title.startswith("$:/themes/")
+            )
+            if is_plugin_tiddler:
+                print(f"[TiddlerStore] Plugin tiddler modified, clearing HTML cache: {title}")
+                self.clear_html_cache()
+        except (json.JSONDecodeError, Exception):
+            pass
+
         # Trigger sync callbacks only for tiddlywiki-originated changes
         # This prevents sync loops (S3->SQLite->S3)
         if source == 'tiddlywiki':
@@ -274,6 +300,14 @@ class TiddlerStore:
             deleted = cursor.rowcount > 0
             if deleted:
                 print(f"[TiddlerStore] Deleted tiddler: {title} (source: {source})")
+
+        # Auto-invalidate HTML cache when a plugin/theme tiddler is deleted
+        if deleted and (
+            title.startswith("$:/plugins/")
+            or title.startswith("$:/themes/")
+        ):
+            print(f"[TiddlerStore] Plugin/theme tiddler deleted, clearing HTML cache: {title}")
+            self.clear_html_cache()
 
         # Trigger sync callbacks only for tiddlywiki-originated changes
         if deleted and source == 'tiddlywiki':
@@ -436,6 +470,104 @@ class TiddlerStore:
                 f"[TiddlerStore] Retrieved {len(tiddlers)} tiddlers for HTML injection"
             )
             return tiddlers
+
+    # =========================================================================
+    # Wiki HTML Cache Methods
+    # =========================================================================
+
+    def compute_plugin_hash(self) -> str:
+        """Compute a hash of all plugin/theme/rawmarkup tiddlers for cache invalidation.
+
+        Returns:
+            str: SHA256 hex digest, or empty string if no relevant tiddlers.
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                SELECT title,
+                       json_extract(tiddler_data, '$.version') as version
+                FROM tiddlers
+                WHERE json_extract(tiddler_data, '$."plugin-type"') IS NOT NULL
+                   OR json_extract(tiddler_data, '$.tags') LIKE '%$:/tags/RawMarkup%'
+                   OR title LIKE '$:/themes/%'
+                ORDER BY title
+                """
+            )
+            rows = cursor.fetchall()
+
+        if not rows:
+            return ""
+
+        parts = [f"{title}:{version or ''}" for title, version in rows]
+        combined = "|".join(parts)
+        return hashlib.sha256(combined.encode("utf-8")).hexdigest()
+
+    def get_cached_html(self, plugin_hash: str) -> Optional[str]:
+        """Return cached baked HTML if plugin_hash matches.
+
+        Args:
+            plugin_hash: The current plugin hash
+
+        Returns:
+            str: Cached HTML content, or None if cache is missing or stale.
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                "SELECT html, plugin_hash FROM wiki_html_cache WHERE id = 1"
+            )
+            row = cursor.fetchone()
+
+        if not row:
+            print(f"[TiddlerStore] HTML cache empty for wiki {self.wiki_id}")
+            return None
+
+        cached_html, cached_hash = row
+        if cached_hash != plugin_hash:
+            print(
+                f"[TiddlerStore] HTML cache stale for wiki {self.wiki_id}: "
+                f"stored={cached_hash[:8]}, current={plugin_hash[:8] if plugin_hash else 'empty'}"
+            )
+            return None
+
+        print(f"[TiddlerStore] HTML cache hit for wiki {self.wiki_id}")
+        return cached_html
+
+    def update_html_cache(self, html: str, plugin_hash: str):
+        """Store baked HTML in the SQLite cache.
+
+        Args:
+            html: The complete baked HTML string.
+            plugin_hash: The plugin hash at the time of baking.
+        """
+        now = datetime.utcnow().isoformat() + "Z"
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO wiki_html_cache (id, html, plugin_hash, generated_at)
+                VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    html = excluded.html,
+                    plugin_hash = excluded.plugin_hash,
+                    generated_at = excluded.generated_at
+                """,
+                (html, plugin_hash, now),
+            )
+            self.db_conn.commit()
+        print(
+            f"[TiddlerStore] HTML cache updated for wiki {self.wiki_id}, "
+            f"hash={plugin_hash[:8] if plugin_hash else 'empty'}, size={len(html)} bytes"
+        )
+
+    def clear_html_cache(self):
+        """Invalidate the HTML cache (e.g., after a plugin tiddler changes)."""
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute("DELETE FROM wiki_html_cache WHERE id = 1")
+            self.db_conn.commit()
+        print(f"[TiddlerStore] HTML cache cleared for wiki {self.wiki_id}")
 
     # =========================================================================
     # Sync Callback Methods

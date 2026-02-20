@@ -152,20 +152,11 @@ function App() {
       if (window.pywebview && window.pywebview.api) {
         const result = await window.pywebview.api.open_wiki(wikiId);
 
-        // On mobile, Python uses load_url() to navigate, so we don't need to do anything
         if (result.is_mobile) {
-          if (result.navigated) {
-            // Python already navigated using load_url(), nothing more to do
-            console.log('[React] Mobile: Python navigated via load_url()');
-          } else if (result.wiki_url) {
-            // Fallback: navigate manually if Python didn't
-            console.log('[React] Mobile: Navigating manually to:', result.wiki_url);
-            const baseUrl = window.location.href.replace(/\/[^\/]*$/, '/');
-            const fullUrl = baseUrl + result.wiki_url;
-            window.location.href = fullUrl;
-          }
+          // Python handles everything via load_html()
+          console.log('[React] Mobile: Python loaded wiki via load_html()');
         } else {
-          console.log('[React] Desktop platform, wiki opened in new window');
+          console.log('[React] Desktop: wiki opened in new window');
         }
       } else {
         console.warn('PyWebView API not available');
