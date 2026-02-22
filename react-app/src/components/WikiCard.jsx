@@ -1,7 +1,7 @@
 import React from 'react';
 import '../styles/WikiCard.css';
 
-const WikiCard = ({ wiki, onOpen, onDelete, onEdit }) => {
+const WikiCard = ({ wiki, onOpen, onDelete, onEdit, onManageBags }) => {
   const formatDate = (dateString) => {
     if (!dateString) return 'Never';
     const date = new Date(dateString);
@@ -31,6 +31,11 @@ const WikiCard = ({ wiki, onOpen, onDelete, onEdit }) => {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
               </svg>
+            </span>
+          )}
+          {wiki.unseenChanges > 0 && (
+            <span className="change-badge" title={`${wiki.unseenChanges} unseen changes`}>
+              {wiki.unseenChanges}
             </span>
           )}
         </div>
@@ -93,6 +98,17 @@ const WikiCard = ({ wiki, onOpen, onDelete, onEdit }) => {
             <path d="M11.5 2.5l2 2M2 14l1-4 9-9 2 2-9 9-4 1z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
           </svg>
           Edit
+        </button>
+        <button
+          className="btn btn-secondary btn-bags"
+          onClick={onManageBags}
+          title="Manage bags & recipe"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M3 3h10v10H3V3z" stroke="currentColor" strokeWidth="1.5"/>
+            <path d="M6 3V1h4v2M3 6h10M3 9h10" stroke="currentColor" strokeWidth="1.5"/>
+          </svg>
+          Bags
         </button>
         <button
           className="btn btn-danger btn-delete"

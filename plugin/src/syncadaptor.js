@@ -55,6 +55,7 @@ if (typeof window !== "undefined" && !pywebviewReady) {
 function PyWebViewSyncAdaptor(options) {
     this.wiki = options.wiki;
     this.logger = new $tw.utils.Logger("PyWebViewSyncAdaptor");
+    this.tiddlerBags = {}; // title -> bag_id mapping for bag-aware tracking
 }
 
 PyWebViewSyncAdaptor.prototype.name = "pywebview";
@@ -128,11 +129,11 @@ PyWebViewSyncAdaptor.prototype.loadTiddler = function (title, callback) {
     }
 
     pywebview.api.get_tiddler(title)
-        .then(function (tiddlerJson) {
-            if (tiddlerJson) {
-                self.logger.log("Loaded tiddler:", title);
-                // Parse JSON string to object for TiddlyWiki
-                var tiddler = JSON.parse(tiddlerJson);
+        .then(function (result) {
+            if (result) {
+                self.logger.log("Loaded tiddler:", title, "(bag:", result.bag_id + ")");
+                var tiddler = JSON.parse(result.tiddler_json);
+                self.tiddlerBags[title] = result.bag_id;
                 callback(null, tiddler);
             } else {
                 self.logger.log("Tiddler not found:", title);
@@ -146,10 +147,10 @@ PyWebViewSyncAdaptor.prototype.loadTiddler = function (title, callback) {
 };
 
 PyWebViewSyncAdaptor.prototype.getTiddlerInfo = function (tiddler) {
-    // Return metadata for all tiddlers to track what's been synced
-    // This helps with deletion detection
+    var title = tiddler.fields.title;
     return {
-        synced: true
+        synced: true,
+        bag_id: this.tiddlerBags[title] || null
     };
 };
 
@@ -175,7 +176,11 @@ PyWebViewSyncAdaptor.prototype.saveTiddler = function (tiddler, callback, option
 
     pywebview.api.put_tiddler(title, tiddlerJson)
         .then(function (response) {
-            self.logger.log("Saved tiddler:", title);
+            // Track bag assignment from response
+            if (response && response.bag_id) {
+                self.tiddlerBags[title] = response.bag_id;
+            }
+            self.logger.log("Saved tiddler:", title, response && response.bag_id ? "(bag: " + response.bag_id + ")" : "");
 
             // If system tiddler (excluding StoryList), trigger debounced HTML save
             if (shouldTriggerHtmlSave) {
@@ -209,6 +214,48 @@ PyWebViewSyncAdaptor.prototype.deleteTiddler = function (title, callback, option
 
     pywebview.api.delete_tiddler(title)
         .then(function (response) {
+            // Handle readonly bag rejection
+            if (response && response.readonly_rejected) {
+                self.logger.log("Delete rejected (readonly bag):", title);
+                var notifications = require("$:/plugins/ykanchan/TWikiAppPlugin/conflict-notifications.js");
+                notifications.showToast({
+                    id: "readonly-" + Date.now(),
+                    title: title,
+                    type: "error",
+                    message: "Cannot delete: tiddler is in a read-only bag"
+                });
+                return callback("Cannot delete from readonly bag");
+            }
+
+            // Clean up bag tracking
+            delete self.tiddlerBags[title];
+
+            // Handle cascade reveal: a lower-priority version surfaced
+            if (response && response.revealed_from_bag) {
+                self.logger.log("Cascade reveal:", title, "from bag", response.revealed_from_bag);
+                // Re-fetch the now-visible version and inject it into TiddlyWiki
+                pywebview.api.get_tiddler(title)
+                    .then(function (result) {
+                        if (result) {
+                            var tiddler = JSON.parse(result.tiddler_json);
+                            self.tiddlerBags[title] = result.bag_id;
+                            $tw.wiki.addTiddler(new $tw.Tiddler(tiddler));
+                            var notifications = require("$:/plugins/ykanchan/TWikiAppPlugin/conflict-notifications.js");
+                            notifications.showToast({
+                                id: "reveal-" + Date.now(),
+                                title: title,
+                                type: "undelete",
+                                message: "Previous version revealed from a lower-priority bag"
+                            });
+                        }
+                        callback(null);
+                    })
+                    .catch(function () {
+                        callback(null);
+                    });
+                return;
+            }
+
             self.logger.log("Deleted tiddler:", title);
             callback(null);
         })

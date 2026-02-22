@@ -10,6 +10,8 @@ from typing import Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from api.s3_sync_manager import S3SyncManager
 
+from api.tiddler_store import TiddlerStore
+
 
 class WikiManager:
     """Manages TiddlyWiki instances including creation, deletion, and metadata."""
@@ -28,9 +30,12 @@ class WikiManager:
         self._metadata_file_str = str(base_path / "app" / "data" / "wikis.json")
         self._base_template_str = str(base_path / "app" / "data" / "base-5.3.8.html")
 
+        self._bags_registry_str = str(base_path / "app" / "data" / "bags_registry.json")
+
         # Ensure directories exist
         Path(self._wikis_dir_str).mkdir(parents=True, exist_ok=True)
         self._initialize_metadata()
+        self._initialize_bags_registry()
 
     # Private methods to access paths as Path objects internally
     def _get_base_dir(self):
@@ -79,6 +84,30 @@ class WikiManager:
         with open(self._metadata_file_str, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
 
+    def _initialize_bags_registry(self):
+        """Initialize bags registry file if it doesn't exist."""
+        if not Path(self._bags_registry_str).exists():
+            self._save_bags_registry([])
+
+    def _load_bags_registry(self) -> list:
+        """Load standalone bags registry."""
+        try:
+            with open(self._bags_registry_str, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return []
+
+    def _save_bags_registry(self, bags: list):
+        """Save standalone bags registry."""
+        with open(self._bags_registry_str, "w", encoding="utf-8") as f:
+            json.dump(bags, f, indent=2, ensure_ascii=False)
+
+    def _remove_from_bags_registry(self, bag_id: str):
+        """Remove a bag from the standalone registry."""
+        bags = self._load_bags_registry()
+        bags = [b for b in bags if b.get("bag_id") != bag_id]
+        self._save_bags_registry(bags)
+
     def get_base_html(self) -> str:
         """Read and return the base TiddlyWiki HTML template.
 
@@ -95,7 +124,11 @@ class WikiManager:
             return f.read()
 
     def create_wiki(self, name: str, description: str = "") -> dict:
-        """Create a new wiki (metadata only — no HTML file).
+        """Create a new wiki with default bag and recipe.
+
+        Creates:
+        1. Wiki metadata in wikis.json
+        2. A per-wiki SQLite DB with new schema and default recipe
 
         Args:
             name: Name for the new wiki
@@ -105,25 +138,50 @@ class WikiManager:
             dict: Wiki metadata dictionary
         """
         wiki_id = str(uuid.uuid4())
+        default_bag_id = str(uuid.uuid4())
+        now = datetime.utcnow().isoformat() + "Z"
 
         wiki_data = {
             "id": wiki_id,
             "name": name.strip(),
             "description": description.strip(),
-            "created_at": datetime.utcnow().isoformat() + "Z",
+            "created_at": now,
             "last_opened": None,
         }
 
+        # Save wiki metadata
         metadata = self._load_metadata()
         metadata["wikis"].append(wiki_data)
         metadata["settings"]["last_wiki_id"] += 1
         self._save_metadata(metadata)
 
-        print(f"[WikiManager] Created wiki metadata: {wiki_id} ({name})")
+        # Create per-wiki DB with new schema via TiddlerStore
+        wikis_dir = self._get_wikis_dir()
+        store = TiddlerStore(wiki_id, wikis_dir)
+
+        # Set up default recipe with one writable bag
+        default_recipe = {
+            "bags": [
+                {
+                    "bag_id": default_bag_id,
+                    "name": f"{name.strip()} Content",
+                    "priority": 0,
+                    "is_writable": True,
+                }
+            ],
+            "plugins": [],
+        }
+        store.save_recipe(default_recipe)
+        store.close()
+
+        print(f"[WikiManager] Created wiki: {wiki_id} ({name}), default bag: {default_bag_id}")
         return wiki_data
 
     def delete_wiki(self, wiki_id: str) -> bool:
         """Delete a wiki by ID.
+
+        Deletes the single per-wiki DB and removes metadata.
+        S3 bags are NOT deleted (they may be shared).
 
         Args:
             wiki_id: UUID of the wiki to delete
@@ -133,27 +191,30 @@ class WikiManager:
 
         Raises:
             ValueError: If wiki not found
-            Exception: If deletion fails
         """
         metadata = self._load_metadata()
-        wiki_to_delete = None
         wiki_index = None
 
         for i, wiki in enumerate(metadata["wikis"]):
             if wiki["id"] == wiki_id:
-                wiki_to_delete = wiki
                 wiki_index = i
                 break
 
-        if wiki_to_delete is None:
+        if wiki_index is None:
             raise ValueError(f"Wiki not found: {wiki_id}")
 
         try:
-            # Delete tiddlers SQLite database (contains tiddlers + html cache)
-            tiddlers_db_path = self._get_wikis_dir() / f"{wiki_id}_tiddlers.db"
-            if tiddlers_db_path.exists():
-                tiddlers_db_path.unlink()
-                print(f"[WikiManager] Deleted tiddlers DB: {wiki_id}")
+            # Delete per-wiki DB
+            wiki_db_path = self._get_wikis_dir() / f"{wiki_id}.db"
+            if wiki_db_path.exists():
+                wiki_db_path.unlink()
+                print(f"[WikiManager] Deleted wiki DB: {wiki_id}")
+
+            # Also clean up old-format recipe DB if it exists
+            old_recipe_path = self._get_wikis_dir() / f"{wiki_id}_recipe.db"
+            if old_recipe_path.exists():
+                old_recipe_path.unlink()
+                print(f"[WikiManager] Deleted old recipe DB: {wiki_id}")
 
             # Remove from metadata
             metadata["wikis"].pop(wiki_index)
@@ -165,7 +226,7 @@ class WikiManager:
             raise Exception(f"Failed to delete wiki: {str(e)}")
 
     def list_wikis(self) -> list:
-        """List all wikis with SQLite DB sizes.
+        """List all wikis with DB sizes.
 
         Returns:
             list: List of wiki metadata dictionaries
@@ -173,9 +234,10 @@ class WikiManager:
         metadata = self._load_metadata()
 
         for wiki in metadata["wikis"]:
-            db_path = self._get_wikis_dir() / f"{wiki['id']}_tiddlers.db"
+            # Single per-wiki DB size
+            wiki_db_path = self._get_wikis_dir() / f"{wiki['id']}.db"
             try:
-                wiki["file_size"] = os.path.getsize(str(db_path))
+                wiki["file_size"] = os.path.getsize(str(wiki_db_path))
             except OSError:
                 wiki["file_size"] = 0
 
@@ -197,9 +259,9 @@ class WikiManager:
 
         for wiki in metadata["wikis"]:
             if wiki["id"] == wiki_id:
-                db_path = self._get_wikis_dir() / f"{wiki['id']}_tiddlers.db"
+                wiki_db_path = self._get_wikis_dir() / f"{wiki_id}.db"
                 try:
-                    wiki["file_size"] = os.path.getsize(str(db_path))
+                    wiki["file_size"] = os.path.getsize(str(wiki_db_path))
                 except OSError:
                     wiki["file_size"] = 0
                 return wiki
@@ -403,12 +465,12 @@ class WikiManager:
     def create_wiki_from_s3(self, wiki_id: str, s3_manager: "S3SyncManager" = None) -> dict:
         """Handle a wiki synced from S3.
 
-        Downloads the HTML from S3 and stores it in the wiki's SQLite cache.
-        On next open, the cache will be used or regenerated via hidden boot.
+        Creates per-wiki DB if needed. Recipe and tiddlers will be populated
+        by on_demand_sync when the wiki is first opened.
 
         Args:
             wiki_id: UUID of the wiki
-            s3_manager: Optional S3SyncManager to download HTML from S3
+            s3_manager: Optional S3SyncManager to download recipe from S3
 
         Returns:
             dict with wiki metadata
@@ -417,24 +479,28 @@ class WikiManager:
 
         for wiki in metadata["wikis"]:
             if wiki["id"] == wiki_id:
-                # Try to download HTML from S3 and store in SQLite cache
+                # Ensure per-wiki DB exists
+                wiki_db_path = self._get_wikis_dir() / f"{wiki_id}.db"
+                if not wiki_db_path.exists():
+                    self._create_db_for_wiki(wiki_id, wiki.get("name", "Untitled"))
+
+                # Try to download recipe from S3 (so on_demand_sync has bag info)
                 if s3_manager:
                     try:
-                        print(f"[WikiManager] Attempting to download HTML from S3 for wiki: {wiki_id}")
-                        result = s3_manager.download_wiki_html(wiki_id)
-                        if result and result.get("html_content"):
-                            from api.tiddler_store import TiddlerStore
-                            wiki_dir = self._get_wikis_dir()
-                            store = TiddlerStore(wiki_id, wiki_dir)
-                            # Use sentinel hash — next open will recompute and regenerate if needed
-                            store.update_html_cache(
-                                result["html_content"],
-                                plugin_hash="s3_downloaded"
+                        wikis_dir = self._get_wikis_dir()
+                        store = TiddlerStore(wiki_id, wikis_dir)
+
+                        recipe_result = s3_manager.download_recipe_metadata(wiki_id)
+                        if recipe_result and recipe_result.get("recipe_data"):
+                            store.save_recipe(
+                                recipe_result["recipe_data"],
+                                etag=recipe_result.get("etag"),
                             )
-                            store.close()
-                            print(f"[WikiManager] Stored S3 HTML in cache for: {wiki_id}")
+                            print(f"[WikiManager] Imported recipe from S3 for: {wiki_id}")
+
+                        store.close()
                     except Exception as e:
-                        print(f"[WikiManager] S3 HTML download failed (non-fatal): {e}")
+                        print(f"[WikiManager] Recipe download failed (non-fatal): {e}")
 
                 # Remove S3 marker flag
                 wiki.pop("synced_from_s3", None)
@@ -442,3 +508,106 @@ class WikiManager:
                 return wiki
 
         raise ValueError(f"Wiki not found in create_wiki_from_s3: {wiki_id}")
+
+    def _create_db_for_wiki(self, wiki_id: str, wiki_name: str):
+        """Create per-wiki DB with new schema for an existing wiki entry (e.g. from S3).
+
+        Args:
+            wiki_id: UUID of the wiki
+            wiki_name: Name of the wiki
+        """
+        default_bag_id = str(uuid.uuid4())
+        wikis_dir = self._get_wikis_dir()
+        store = TiddlerStore(wiki_id, wikis_dir)
+
+        # Set up default recipe
+        default_recipe = {
+            "bags": [
+                {
+                    "bag_id": default_bag_id,
+                    "name": f"{wiki_name} Content",
+                    "priority": 0,
+                    "is_writable": True,
+                }
+            ],
+            "plugins": [],
+        }
+        store.save_recipe(default_recipe)
+        store.close()
+        print(f"[WikiManager] Created DB for existing wiki: {wiki_id}")
+
+    # =========================================================================
+    # Bag Management Methods
+    # =========================================================================
+
+    def create_bag(self, name: str, description: str = "") -> dict:
+        """Create a standalone bag.
+
+        Generates a bag_id and persists to the local bags registry.
+        The caller is responsible for S3 registration if needed.
+
+        Args:
+            name: Bag name
+            description: Optional description
+
+        Returns:
+            dict: Bag metadata with bag_id
+        """
+        bag_id = str(uuid.uuid4())
+        now = datetime.utcnow().isoformat() + "Z"
+
+        bag_info = {
+            "bag_id": bag_id,
+            "name": name,
+            "description": description,
+            "created_at": now,
+        }
+
+        # Persist to local registry
+        registry = self._load_bags_registry()
+        registry.append(bag_info)
+        self._save_bags_registry(registry)
+
+        print(f"[WikiManager] Created bag: {bag_id} ({name})")
+        return bag_info
+
+    def list_all_bags(self) -> list[dict]:
+        """List all unique bags (from recipes + standalone registry).
+
+        Returns:
+            list: Bag metadata dicts
+        """
+        wikis_dir = self._get_wikis_dir()
+        seen_bags = {}  # bag_id → bag info
+
+        # 1. Collect bags from all wikis' recipes
+        metadata = self._load_metadata()
+        for wiki in metadata["wikis"]:
+            wiki_id = wiki["id"]
+            try:
+                store = TiddlerStore(wiki_id, wikis_dir)
+                recipe = store.get_recipe()
+                store.close()
+
+                if recipe:
+                    for bag in recipe.get("bags", []):
+                        bag_id = bag.get("bag_id")
+                        if bag_id and bag_id not in seen_bags:
+                            seen_bags[bag_id] = {
+                                "bag_id": bag_id,
+                                "name": bag.get("name", bag_id),
+                                "description": bag.get("description", ""),
+                                "created_at": bag.get("created_at", ""),
+                                "priority": bag.get("priority", 0),
+                                "is_writable": bag.get("is_writable", True),
+                            }
+            except Exception as e:
+                print(f"[WikiManager] Error reading recipe for wiki {wiki_id}: {e}")
+
+        # 2. Merge standalone bags from registry (not yet added to any recipe)
+        for bag in self._load_bags_registry():
+            bag_id = bag.get("bag_id")
+            if bag_id and bag_id not in seen_bags:
+                seen_bags[bag_id] = bag
+
+        return list(seen_bags.values())

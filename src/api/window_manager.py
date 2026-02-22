@@ -282,9 +282,10 @@ class WindowManager:
         if baked_html is None:
             raise RuntimeError("Hidden boot timed out — no baked HTML received")
 
-        # Store the result in SQLite
+        # Store the result in SQLite (local cache only)
         tiddler_store.update_html_cache(baked_html, plugin_hash)
-        print(f"[WindowManager] Baking complete, {len(baked_html)} bytes cached")
+        print(f"[WindowManager] Baking complete, {len(baked_html)} bytes cached locally")
+
         return baked_html
 
     # =========================================================================

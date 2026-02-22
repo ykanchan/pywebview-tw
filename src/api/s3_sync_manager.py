@@ -622,6 +622,345 @@ class S3SyncManager:
             self._handle_client_error(e, f"check wiki HTML existence {wiki_id}")
 
     # =========================================================================
+    # Bag-Level Operations (Phase 6)
+    # =========================================================================
+
+    def _get_bag_tiddler_key(self, bag_id: str, title_hash: str) -> str:
+        """Get S3 key for a tiddler in a bag.
+
+        Args:
+            bag_id: Bag identifier
+            title_hash: SHA256 hash of tiddler title
+
+        Returns:
+            S3 object key for the tiddler
+        """
+        return f"bags/{bag_id}/tiddlers/{title_hash}.json"
+
+    def upload_bag_tiddler(self, bag_id: str, title: str, tiddler_json: str) -> str:
+        """Upload a tiddler to a bag in S3.
+
+        Args:
+            bag_id: Bag identifier
+            title: Tiddler title
+            tiddler_json: Tiddler data as JSON string
+
+        Returns:
+            ETag of the uploaded object
+
+        Raises:
+            AuthenticationError: If AWS credentials are invalid
+            NetworkError: If cannot connect to S3
+            S3SyncError: For other S3 errors
+        """
+        title_hash = self.title_to_hash(title)
+        s3_key = self._get_bag_tiddler_key(bag_id, title_hash)
+
+        try:
+            response = self._client.put_object(
+                Bucket=self.bucket,
+                Key=s3_key,
+                Body=tiddler_json.encode("utf-8"),
+                ContentType="application/json",
+                Metadata={
+                    "title": title,
+                    "uploaded_at": datetime.utcnow().isoformat() + "Z",
+                },
+            )
+            etag = response.get("ETag", "").strip('"')
+            print(f"[S3] Uploaded bag tiddler: {bag_id}/{title} (ETag: {etag})")
+            return etag
+
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Cannot connect to S3. Check your internet connection and endpoint."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            self._handle_client_error(e, f"upload bag tiddler '{title}' to bag {bag_id}")
+
+    def download_bag_tiddler(self, bag_id: str, title_hash: str) -> Optional[dict]:
+        """Download a tiddler from a bag in S3.
+
+        Args:
+            bag_id: Bag identifier
+            title_hash: SHA256 hash of tiddler title
+
+        Returns:
+            dict with tiddler_data and etag, or None if not found
+
+        Raises:
+            AuthenticationError: If AWS credentials are invalid
+            NetworkError: If cannot connect to S3
+            S3SyncError: For other S3 errors
+        """
+        s3_key = self._get_bag_tiddler_key(bag_id, title_hash)
+
+        try:
+            response = self._client.get_object(Bucket=self.bucket, Key=s3_key)
+            tiddler_data = response["Body"].read().decode("utf-8")
+            etag = response.get("ETag", "").strip('"')
+
+            return {"tiddler_data": tiddler_data, "etag": etag}
+
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "NoSuchKey":
+                return None
+            self._handle_client_error(e, f"download bag tiddler {title_hash} from bag {bag_id}")
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Cannot connect to S3. Check your internet connection and endpoint."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+
+    def list_bag_tiddlers(self, bag_id: str) -> list:
+        """List all tiddlers in a bag on S3.
+
+        Args:
+            bag_id: Bag identifier
+
+        Returns:
+            List of dicts with keys: title_hash, etag, size, last_modified
+
+        Raises:
+            AuthenticationError: If AWS credentials are invalid
+            NetworkError: If cannot connect to S3
+            S3SyncError: For other S3 errors
+        """
+        prefix = f"bags/{bag_id}/tiddlers/"
+        tiddlers = []
+
+        try:
+            paginator = self._client.get_paginator("list_objects_v2")
+            pages = paginator.paginate(Bucket=self.bucket, Prefix=prefix)
+
+            for page in pages:
+                if "Contents" not in page:
+                    break
+
+                for obj in page["Contents"]:
+                    # Extract title_hash from key: bags/{bag_id}/tiddlers/{hash}.json
+                    key = obj["Key"]
+                    if not key.endswith(".json"):
+                        continue
+
+                    title_hash = key.split("/")[-1].replace(".json", "")
+
+                    tiddlers.append(
+                        {
+                            "title_hash": title_hash,
+                            "etag": obj.get("ETag", "").strip('"'),
+                            "size": obj.get("Size", 0),
+                            "last_modified": obj.get("LastModified"),
+                        }
+                    )
+
+            return tiddlers
+
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Cannot connect to S3. Check your internet connection and endpoint."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            self._handle_client_error(e, f"list tiddlers for bag {bag_id}")
+
+    def delete_bag_tiddler(self, bag_id: str, title_hash: str) -> bool:
+        """Delete a tiddler from a bag in S3.
+
+        Args:
+            bag_id: Bag identifier
+            title_hash: SHA256 hash of tiddler title
+
+        Returns:
+            True if deleted successfully
+
+        Raises:
+            AuthenticationError: If AWS credentials are invalid
+            NetworkError: If cannot connect to S3
+            S3SyncError: For other S3 errors
+        """
+        s3_key = self._get_bag_tiddler_key(bag_id, title_hash)
+
+        try:
+            self._client.delete_object(Bucket=self.bucket, Key=s3_key)
+            print(f"[S3] Deleted bag tiddler: {bag_id}/{title_hash}")
+            return True
+
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Cannot connect to S3. Check your internet connection and endpoint."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            self._handle_client_error(e, f"delete bag tiddler {title_hash} from bag {bag_id}")
+
+    def delete_bag(self, bag_id: str) -> bool:
+        """Delete all tiddlers in a bag from S3.
+
+        Args:
+            bag_id: Bag identifier
+
+        Returns:
+            True if deleted successfully
+        """
+        prefix = f"bags/{bag_id}/tiddlers/"
+
+        try:
+            # List all objects under the bag prefix
+            paginator = self._client.get_paginator("list_objects_v2")
+            pages = paginator.paginate(Bucket=self.bucket, Prefix=prefix)
+
+            objects_to_delete = []
+            for page in pages:
+                for obj in page.get("Contents", []):
+                    objects_to_delete.append({"Key": obj["Key"]})
+
+            if objects_to_delete:
+                # Delete in batches of 1000 (S3 limit)
+                for i in range(0, len(objects_to_delete), 1000):
+                    batch = objects_to_delete[i : i + 1000]
+                    self._client.delete_objects(
+                        Bucket=self.bucket, Delete={"Objects": batch}
+                    )
+
+                print(f"[S3] Deleted bag {bag_id} ({len(objects_to_delete)} objects)")
+            else:
+                print(f"[S3] Bag {bag_id} was empty or not found")
+
+            return True
+
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Cannot connect to S3. Check your internet connection and endpoint."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            self._handle_client_error(e, f"delete bag {bag_id}")
+
+    # =========================================================================
+    # Recipe Metadata Operations
+    # =========================================================================
+
+    def _get_recipe_metadata_key(self, wiki_id: str) -> str:
+        """Get S3 key for a wiki's recipe metadata file.
+
+        Args:
+            wiki_id: Wiki identifier
+
+        Returns:
+            S3 object key for the recipe.json file
+        """
+        return f"wikis/{wiki_id}/recipe.json"
+
+    def upload_recipe_metadata(self, wiki_id: str, recipe_data: dict) -> str:
+        """Upload recipe metadata (plugins, bags) to S3.
+
+        Args:
+            wiki_id: Wiki identifier
+            recipe_data: Dictionary containing:
+                - plugins: List of plugin titles
+                - bags: List of bag metadata dicts
+                - plugin_hash: SHA256 hash of plugin configuration
+                - updated_at: ISO timestamp
+
+        Returns:
+            ETag of the uploaded object
+
+        Raises:
+            NetworkError: If network is unavailable
+            AuthenticationError: If credentials are invalid
+            S3SyncError: For other S3 errors
+        """
+        s3_key = self._get_recipe_metadata_key(wiki_id)
+
+        try:
+            import json
+
+            json_content = json.dumps(recipe_data, indent=2, ensure_ascii=False)
+
+            response = self._client.put_object(
+                Bucket=self.bucket,
+                Key=s3_key,
+                Body=json_content.encode("utf-8"),
+                ContentType="application/json",
+                Metadata={
+                    "wiki_id": wiki_id,
+                    "updated_at": recipe_data.get("updated_at", datetime.utcnow().isoformat() + "Z"),
+                },
+            )
+
+            etag = response.get("ETag", "").strip('"')
+            print(f"[S3SyncManager] Uploaded recipe metadata for {wiki_id}, ETag: {etag}")
+            return etag
+
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            self._handle_client_error(e, f"upload recipe metadata for {wiki_id}")
+
+    def download_recipe_metadata(self, wiki_id: str) -> Optional[dict]:
+        """Download recipe metadata (plugins, bags) from S3.
+
+        Args:
+            wiki_id: Wiki identifier
+
+        Returns:
+            dict with recipe_data and etag:
+                {
+                    'recipe_data': {
+                        'plugins': [...],
+                        'bags': [...],
+                        'plugin_hash': str,
+                        'updated_at': str
+                    },
+                    'etag': str
+                }
+            or None if not found
+
+        Raises:
+            NetworkError: If network is unavailable
+            AuthenticationError: If credentials are invalid
+            S3SyncError: For other S3 errors
+        """
+        s3_key = self._get_recipe_metadata_key(wiki_id)
+
+        try:
+            import json
+
+            response = self._client.get_object(Bucket=self.bucket, Key=s3_key)
+
+            json_content = response["Body"].read().decode("utf-8")
+            recipe_data = json.loads(json_content)
+            etag = response.get("ETag", "").strip('"')
+
+            print(
+                f"[S3SyncManager] Downloaded recipe metadata for {wiki_id}, plugins: {len(recipe_data.get('plugins', []))}"
+            )
+            return {"recipe_data": recipe_data, "etag": etag}
+
+        except EndpointConnectionError:
+            raise NetworkError(
+                "Unable to connect to S3. Check your network connection."
+            )
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "NoSuchKey":
+                print(f"[S3SyncManager] No recipe metadata found for {wiki_id}")
+                return None
+            self._handle_client_error(e, f"download recipe metadata for {wiki_id}")
+
+    # =========================================================================
     # Version History Methods
     # =========================================================================
 

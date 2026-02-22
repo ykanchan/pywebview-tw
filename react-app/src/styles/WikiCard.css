@@ -58,6 +58,21 @@
   height: 14px;
 }
 
+.change-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+  color: white;
+  border-radius: 12px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  box-shadow: 0 2px 4px rgba(245, 158, 11, 0.3);
+}
+
 .wiki-card-body {
   padding: var(--spacing-lg);
   flex: 1;
@@ -117,18 +132,17 @@
 
 .wiki-card-footer .btn {
   flex: 1;
-  font-size: 0.8125rem;
-  padding: 0.5rem 1rem;
+  font-size: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  min-width: 0; /* Allow buttons to shrink below content width */
 }
 
 .btn-open {
-  flex: 2;
+  flex: 1.5;
 }
 
-.btn-edit {
-  flex: 1;
-}
-
+.btn-edit,
+.btn-bags,
 .btn-delete {
   flex: 1;
 }

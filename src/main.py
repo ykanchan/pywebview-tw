@@ -63,7 +63,7 @@ class WikiWindowAPI:
         self._credential_manager = credential_manager
         self._window = None  # Will be set after window creation
 
-        # Initialize TiddlerStore for this wiki (private to avoid PyWebView serialization issues)
+        # Initialize TiddlerStore for this wiki (single DB per wiki)
         self._tiddler_store = TiddlerStore(wiki_id, Path(wiki_dir))
         print(f"[WikiWindowAPI] Initialized TiddlerStore for wiki {wiki_id}")
 
@@ -113,9 +113,10 @@ class WikiWindowAPI:
     def save(self, payload: dict) -> str:
         """Save wiki content for this specific wiki (full HTML save).
 
-        Uploads to S3 if enabled. Does NOT update the HTML cache —
-        only the hidden boot baking process should populate it, because
-        the save HTML may not reflect pending plugin changes that need a reload.
+        Records the HTML save timestamp for sync tracking.
+        Does NOT update the HTML cache or upload to S3 — only the hidden boot
+        baking process should do those, because the save HTML may not reflect
+        pending plugin changes that need a reload.
 
         Args:
             payload: Dictionary with 'text' (HTML content)
@@ -135,16 +136,9 @@ class WikiWindowAPI:
             # Record the HTML save timestamp for smart first-sync
             self._tiddler_store.record_html_save()
 
-            # Upload HTML to S3 if sync is enabled
-            if self._s3_manager:
-                try:
-                    print(f"[WikiWindowAPI] Uploading HTML to S3...")
-                    self._s3_manager.upload_wiki_html(self.wiki_id, html_content)
-                    print(f"[WikiWindowAPI] HTML uploaded to S3 successfully")
-                except Exception as s3_error:
-                    print(
-                        f"[WikiWindowAPI] S3 HTML upload failed (non-fatal): {s3_error}"
-                    )
+            # NOTE: Baked HTML is NEVER uploaded to S3.
+            # Each client regenerates HTML locally from tiddlers + plugins.
+            # Only tiddlers and recipe metadata (plugins list) are synced via S3.
 
             print(f"[WikiWindowAPI] Save successful")
             return "Save successful"
@@ -222,23 +216,26 @@ class WikiWindowAPI:
             traceback.print_exc()
             raise
 
-    def get_tiddler(self, title: str) -> str:
-        """Get a complete tiddler by title.
+    def get_tiddler(self, title: str) -> dict:
+        """Get a complete tiddler by title with bag provenance.
 
         Args:
             title: Tiddler title
 
         Returns:
-            str: Complete tiddler data as JSON string, or None if not found
+            dict: {tiddler_json: str, bag_id: str} or None if not found
         """
         try:
             print(f"[WikiWindowAPI] get_tiddler called: {title}")
-            tiddler_json = self._tiddler_store.get_tiddler(title)
-            if tiddler_json:
-                print(f"[WikiWindowAPI] Found tiddler: {title}")
+            result = self._tiddler_store.get_tiddler_with_bag(title)
+            if result:
+                print(
+                    f"[WikiWindowAPI] Found tiddler: {title} (bag: {result['bag_id']})"
+                )
+                return result
             else:
                 print(f"[WikiWindowAPI] Tiddler not found: {title}")
-            return tiddler_json
+                return None
         except Exception as e:
             print(f"[WikiWindowAPI] Error getting tiddler: {e}")
             import traceback
@@ -247,14 +244,14 @@ class WikiWindowAPI:
             raise
 
     def put_tiddler(self, title: str, tiddler_json: str) -> dict:
-        """Create or update a tiddler.
+        """Create or update a tiddler (routed to appropriate bag).
 
         Args:
             title: Tiddler title
             tiddler_json: Tiddler data as JSON string (from TiddlyWiki's getTiddlerAsJson)
 
         Returns:
-            dict: Response indicating success
+            dict: Response with success status and bag_id
         """
         try:
             print(f"[WikiWindowAPI] put_tiddler called: {title}")
@@ -272,33 +269,91 @@ class WikiWindowAPI:
             raise
 
     def delete_tiddler(self, title: str) -> dict:
-        """Delete a tiddler.
+        """Delete a tiddler (bag-aware).
+
+        If the tiddler is in a readonly bag, deletion fails.
+        If a lower-priority version exists, it surfaces after deletion.
 
         Args:
             title: Tiddler title
 
         Returns:
-            dict: Response indicating success
+            dict: {status, deleted, revealed_from_bag, readonly_rejected}
         """
         try:
             print(f"[WikiWindowAPI] delete_tiddler called: {title}")
 
             # Sync history tiddler is local-only — skip sync callback
             source = "conflict" if title == "$:/SyncOverwriteLog" else "tiddlywiki"
-            deleted = self._tiddler_store.delete_tiddler(title, source=source)
+            result = self._tiddler_store.delete_tiddler(title, source=source)
 
-            if deleted:
+            result["status"] = "success"
+            if result.get("deleted"):
                 print(f"[WikiWindowAPI] Deleted tiddler: {title}")
+                if result.get("revealed_from_bag"):
+                    print(
+                        f"[WikiWindowAPI] Revealed version from bag: {result['revealed_from_bag']}"
+                    )
+            elif result.get("readonly_rejected"):
+                print(f"[WikiWindowAPI] Delete rejected (readonly bag): {title}")
             else:
-                print(f"[WikiWindowAPI] Tiddler not found (already deleted?): {title}")
+                print(f"[WikiWindowAPI] Tiddler not found: {title}")
 
-            return {"status": "success"}
+            return result
         except Exception as e:
             print(f"[WikiWindowAPI] Error deleting tiddler: {e}")
             import traceback
 
             traceback.print_exc()
             raise
+
+    # =========================================================================
+    # Bag/Recipe API Methods (exposed to TiddlyWiki JS)
+    # =========================================================================
+
+    def get_recipe_info(self) -> dict:
+        """Get current recipe configuration with bag list and plugins.
+
+        Returns:
+            dict: {recipe_id, bags: [...], plugins: [...]}
+        """
+        try:
+            recipe = self._tiddler_store.get_recipe()
+            return {
+                "recipe_id": self.wiki_id,
+                "bags": recipe.get("bags", []) if recipe else [],
+                "plugins": recipe.get("plugins", []) if recipe else [],
+            }
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error getting recipe info: {e}")
+            return {"error": str(e)}
+
+    def get_tiddler_bag_info(self, title: str) -> dict:
+        """Get which bag a tiddler comes from and if it's editable.
+
+        Args:
+            title: Tiddler title
+
+        Returns:
+            dict: Bag provenance info
+        """
+        try:
+            return self._tiddler_store.get_tiddler_bag_info(title)
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error getting tiddler bag info: {e}")
+            return {"error": str(e)}
+
+    def list_bags(self) -> list:
+        """List all bags in this recipe with metadata.
+
+        Returns:
+            list: Bag info dicts
+        """
+        try:
+            return self._tiddler_store.get_recipe_bags_sorted()
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error listing bags: {e}")
+            return []
 
     # S3 Sync Methods
 
@@ -335,20 +390,27 @@ class WikiWindowAPI:
         )
         print(f"[WikiWindowAPI] SyncCoordinator created (driven by TiddlyWiki syncer)")
 
-    def _on_tiddler_change(self, event: str, title: str, data: Optional[str] = None):
+    def _on_tiddler_change(
+        self,
+        event: str,
+        title: str,
+        data: Optional[str] = None,
+        bag_id: Optional[str] = None,
+    ):
         """Handle tiddler change events for S3 sync and plugin rebake.
 
         Args:
             event: 'put' or 'delete'
             title: Tiddler title
             data: Tiddler JSON data (for 'put')
+            bag_id: Target bag ID
         """
         print(
-            f"[WikiWindowAPI] _on_tiddler_change called: event={event}, title={title}"
+            f"[WikiWindowAPI] _on_tiddler_change called: event={event}, title={title}, bag={bag_id}"
         )
         if self._sync_coordinator:
             print(f"[WikiWindowAPI] Queuing S3 push for: {title}")
-            self._sync_coordinator.queue_push(title, event, data)
+            self._sync_coordinator.queue_push(title, event, data, bag_id)
 
             # If an overwrite was logged, push the log tiddler to TiddlyWiki immediately
             if self._sync_coordinator._overwrite_log_dirty:
@@ -607,6 +669,91 @@ class WikiWindowAPI:
             print(f"[WikiWindowAPI] Error pushing sync log to TiddlyWiki: {e}")
 
     # =========================================================================
+    # Sync Change Log (Phase 6)
+    # =========================================================================
+
+    def create_sync_change_log(self, changes: list):
+        """Create or update $:/SyncOverrideLogs tiddler with sync changes.
+
+        Args:
+            changes: List of change dicts with {title, type, timestamp} keys
+                     where type is 'added', 'modified', or 'deleted'
+        """
+        if not changes:
+            return
+
+        try:
+            import json
+            from datetime import datetime
+
+            # Group changes by type
+            added = [c for c in changes if c.get("change_type") == "added"]
+            modified = [c for c in changes if c.get("change_type") == "modified"]
+            deleted = [c for c in changes if c.get("change_type") == "deleted"]
+
+            # Format change lists
+            def format_change_list(items):
+                if not items:
+                    return "(none)"
+                lines = []
+                for item in items:
+                    timestamp = item.get("timestamp", "")
+                    try:
+                        # Convert ISO timestamp to readable format
+                        dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                        formatted_time = dt.strftime("%Y-%m-%d %I:%M %p")
+                    except:
+                        formatted_time = timestamp
+
+                    lines.append(f"* [[{item['tiddler_title']}]] ({formatted_time})")
+                return "\n".join(lines)
+
+            # Build tiddler text in wikitext format
+            text = f"""!! Recent Sync Changes
+
+!!! {{{{$:/core/images/new-button}}}} Added ({len(added)})
+{format_change_list(added)}
+
+!!! {{{{$:/core/images/edit-button}}}} Modified ({len(modified)})
+{format_change_list(modified)}
+
+!!! {{{{$:/core/images/delete-button}}}} Deleted ({len(deleted)})
+{format_change_list(deleted)}
+
+---
+Last sync: {datetime.utcnow().strftime('%Y-%m-%d %I:%M %p')} UTC
+"""
+
+            # Create tiddler object
+            log_tiddler = {
+                "title": "$:/SyncOverrideLogs",
+                "text": text,
+                "tags": "$:/tags/SideBar",
+                "caption": "Sync Changes",
+                "type": "text/vnd.tiddlywiki",
+            }
+            log_json = json.dumps(log_tiddler)
+
+            # Save to default writable bag (source='conflict' prevents S3 sync)
+            self._tiddler_store.put_tiddler(
+                "$:/SyncOverrideLogs", log_json, source="conflict"
+            )
+
+            # Push to TiddlyWiki immediately if window is available
+            if self._window:
+                self._inject_tiddler_to_tiddlywiki("$:/SyncOverrideLogs")
+
+            print(
+                f"[WikiWindowAPI] Created $:/SyncOverrideLogs with {len(changes)} changes"
+            )
+
+        except Exception as e:
+            print(f"[WikiWindowAPI] Error creating sync change log: {e}")
+            import traceback
+
+            traceback.print_exc()
+
+    # =========================================================================
     # Version History Methods
     # =========================================================================
 
@@ -810,6 +957,9 @@ class MultiWikiApp:
         # relative paths like ../../assets/tiddlywikicore-5.3.8.js resolve correctly
         self._wikis_dir = str((base_path / "app" / "data" / "wikis").resolve())
 
+        # Ensure wikis directory exists
+        Path(self._wikis_dir).mkdir(parents=True, exist_ok=True)
+
         self.window_manager = WindowManager(
             base_html=self._base_html,
             wikis_dir=self._wikis_dir,
@@ -867,7 +1017,9 @@ class MultiWikiApp:
         else:
             print(f"[API] S3 env vars not set, skipping auto-config")
 
+    # =========================================================================
     # API methods exposed to JavaScript
+    # =========================================================================
     def test_api(self) -> str:
         """Test method to verify API is working.
 
@@ -975,7 +1127,7 @@ class MultiWikiApp:
     def open_wiki(self, wiki_id: str) -> dict:
         """Open a wiki in a new window (desktop) or navigate to it (mobile).
 
-        Uses SQLite-cached HTML with hidden-window baking on cache miss.
+        Flow: create WikiWindowAPI → on-demand S3 sync → bake HTML → open window.
 
         Args:
             wiki_id: UUID of the wiki to open
@@ -990,8 +1142,33 @@ class MultiWikiApp:
             # Update last opened timestamp
             self.wiki_manager.update_last_opened(wiki_id)
 
-            # Get baked wiki HTML (from cache or via hidden boot)
-            wiki_html = self._get_or_bake_wiki_html(wiki_id)
+            wikis_dir = str(self.wiki_manager._get_wikis_dir())
+
+            # Create WikiWindowAPI first (initializes TiddlerStore + SyncCoordinator)
+            wiki_api = WikiWindowAPI(
+                wiki_id,
+                wikis_dir,
+                self.wiki_manager,
+                self.window_manager,
+                s3_manager=self._s3_manager if self._s3_unlocked else None,
+                credential_manager=self._credential_manager,
+            )
+
+            # Run on-demand sync if S3 is enabled (before baking HTML)
+            if wiki_api._sync_coordinator:
+                try:
+                    sync_result = wiki_api._sync_coordinator.on_demand_sync()
+                    print(f"[API] On-demand sync complete: {sync_result}")
+                except Exception as e:
+                    print(f"[API] On-demand sync failed (continuing): {e}")
+                    import traceback
+
+                    traceback.print_exc()
+
+            # Get baked wiki HTML (uses existing tiddler_store to avoid re-opening DB)
+            wiki_html = self._get_or_bake_wiki_html(
+                wiki_id, tiddler_store=wiki_api._tiddler_store
+            )
 
             # Detect platform
             is_android_env = (
@@ -1001,25 +1178,15 @@ class MultiWikiApp:
             )
             is_mobile = is_android_env
 
-            wikis_dir = str(self.wiki_manager._get_wikis_dir())
-
             if is_mobile:
                 print(f"[API] Mobile platform detected")
                 self._current_wiki_id = wiki_id
-
-                self._mobile_wiki_api = WikiWindowAPI(
-                    wiki_id,
-                    wikis_dir,
-                    self.wiki_manager,
-                    self.window_manager,
-                    s3_manager=self._s3_manager if self._s3_unlocked else None,
-                    credential_manager=self._credential_manager,
-                )
+                self._mobile_wiki_api = wiki_api
 
                 self.window_manager.load_wiki_html_in_window(
                     self.window_manager.main_window,
                     wiki_html,
-                    js_api=self._mobile_wiki_api,
+                    js_api=wiki_api,
                 )
 
                 return {
@@ -1031,15 +1198,6 @@ class MultiWikiApp:
                 }
             else:
                 print(f"[API] Desktop platform, creating window for: {wiki['name']}")
-
-                wiki_api = WikiWindowAPI(
-                    wiki_id,
-                    wikis_dir,
-                    self.wiki_manager,
-                    self.window_manager,
-                    s3_manager=self._s3_manager if self._s3_unlocked else None,
-                    credential_manager=self._credential_manager,
-                )
 
                 self.window_manager.create_wiki_window(
                     wiki_id, wiki_html, wiki["name"], js_api=wiki_api
@@ -1054,7 +1212,9 @@ class MultiWikiApp:
             traceback.print_exc()
             raise
 
-    def _get_or_bake_wiki_html(self, wiki_id: str) -> str:
+    def _get_or_bake_wiki_html(
+        self, wiki_id: str, tiddler_store: TiddlerStore = None
+    ) -> str:
         """Get baked wiki HTML from cache or generate via hidden boot.
 
         HTML uses original relative paths (e.g. ../../assets/tiddlywikicore-5.3.8.js).
@@ -1063,12 +1223,17 @@ class MultiWikiApp:
 
         Args:
             wiki_id: UUID of the wiki
+            tiddler_store: Optional existing TiddlerStore (avoids re-opening DB)
 
         Returns:
             str: Baked HTML content (relative paths intact)
         """
-        wikis_dir = self.wiki_manager._get_wikis_dir()
-        store = TiddlerStore(wiki_id, wikis_dir)
+        own_store = tiddler_store is None
+        if own_store:
+            wikis_dir = self.wiki_manager._get_wikis_dir()
+            store = TiddlerStore(wiki_id, wikis_dir)
+        else:
+            store = tiddler_store
 
         try:
             plugin_hash = store.compute_plugin_hash()
@@ -1091,7 +1256,7 @@ class MultiWikiApp:
                 store.update_html_cache(self._base_html, plugin_hash)
                 return self._base_html
 
-            # Bake via hidden window
+            # Bake via hidden window (local only, not uploaded to S3)
             baked_html = self.window_manager.bake_wiki_html(
                 plugin_tiddlers=plugin_tiddlers,
                 tiddler_store=store,
@@ -1105,7 +1270,8 @@ class MultiWikiApp:
             return baked_html
 
         finally:
-            store.close()
+            if own_store:
+                store.close()
 
     def _get_plugin_tiddlers_for_baking(self, store: TiddlerStore) -> list:
         """Get plugin/theme/rawmarkup tiddlers for hidden boot baking.
@@ -1170,7 +1336,7 @@ class MultiWikiApp:
             )
         raise ValueError("No wiki is currently open on mobile")
 
-    def get_tiddler(self, title: str) -> str:
+    def get_tiddler(self, title: str) -> dict:
         """Proxy to WikiWindowAPI.get_tiddler for mobile."""
         if self._mobile_wiki_api:
             return self._mobile_wiki_api.get_tiddler(title)
@@ -1233,6 +1399,320 @@ class MultiWikiApp:
         if self._mobile_wiki_api:
             return self._mobile_wiki_api.get_conflict_count()
         return {"notification_count": 0}
+
+    # =========================================================================
+    # Bag/Recipe Management API Methods
+    # =========================================================================
+
+    def create_bag(self, name: str, description: str = "") -> dict:
+        """Create a standalone bag (not yet added to any wiki).
+
+        Args:
+            name: Bag name
+            description: Optional description
+
+        Returns:
+            dict: Bag metadata
+        """
+        try:
+            return self.wiki_manager.create_bag(name, description)
+        except Exception as e:
+            print(f"[API] Error creating bag: {e}")
+            return {"error": str(e)}
+
+    def list_all_bags(self) -> list:
+        """List all bags across all wikis.
+
+        Returns:
+            list: Bag metadata dicts
+        """
+        try:
+            return self.wiki_manager.list_all_bags()
+        except Exception as e:
+            print(f"[API] Error listing bags: {e}")
+            return []
+
+    def get_recipe_info(self, wiki_id: str) -> dict:
+        """Get recipe configuration for a specific wiki.
+
+        Args:
+            wiki_id: Wiki UUID
+
+        Returns:
+            dict: {recipe_id, bags: [...], plugins: [...]}
+        """
+        try:
+            wikis_dir = self.wiki_manager._get_wikis_dir()
+            store = TiddlerStore(wiki_id, wikis_dir)
+
+            recipe = store.get_recipe()
+            store.close()
+
+            return {
+                "recipe_id": wiki_id,
+                "bags": recipe.get("bags", []) if recipe else [],
+                "plugins": recipe.get("plugins", []) if recipe else [],
+            }
+        except Exception as e:
+            print(f"[API] Error getting recipe info: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return {"error": str(e)}
+
+    def add_bag_to_wiki(
+        self, wiki_id: str, bag_id: str, priority: int, is_writable: bool = True
+    ) -> dict:
+        """Add an existing bag to a wiki's recipe.
+
+        Args:
+            wiki_id: Wiki UUID
+            bag_id: Bag UUID
+            priority: Priority level
+            is_writable: Whether writes are allowed
+
+        Returns:
+            dict: Result
+        """
+        try:
+            wikis_dir = self.wiki_manager._get_wikis_dir()
+            store = TiddlerStore(wiki_id, wikis_dir)
+
+            recipe = store.get_recipe() or {"bags": [], "plugins": []}
+            bags = recipe.get("bags", [])
+
+            # Check if bag already in recipe
+            if any(b["bag_id"] == bag_id for b in bags):
+                store.close()
+                return {"error": f"Bag {bag_id} already in recipe"}
+
+            bags.append(
+                {
+                    "bag_id": bag_id,
+                    "priority": priority,
+                    "is_writable": is_writable,
+                }
+            )
+            recipe["bags"] = bags
+            store.save_recipe(recipe)
+
+            # Remove from standalone registry (now part of a recipe)
+            self.wiki_manager._remove_from_bags_registry(bag_id)
+
+            # Upload updated recipe to S3 if available
+            if self._s3_unlocked and self._s3_manager:
+                try:
+                    self._s3_manager.upload_recipe_metadata(wiki_id, recipe)
+                except Exception as e:
+                    print(f"[API] Failed to upload recipe to S3: {e}")
+
+            store.close()
+            return {"success": True}
+        except Exception as e:
+            print(f"[API] Error adding bag to wiki: {e}")
+            return {"error": str(e)}
+
+    def remove_bag_from_wiki(self, wiki_id: str, bag_id: str) -> dict:
+        """Remove a bag from a wiki's recipe (does not delete the bag).
+
+        Args:
+            wiki_id: Wiki UUID
+            bag_id: Bag UUID
+
+        Returns:
+            dict: Result
+        """
+        try:
+            wikis_dir = self.wiki_manager._get_wikis_dir()
+            store = TiddlerStore(wiki_id, wikis_dir)
+
+            recipe = store.get_recipe() or {"bags": [], "plugins": []}
+            bags = recipe.get("bags", [])
+            original_len = len(bags)
+            recipe["bags"] = [b for b in bags if b["bag_id"] != bag_id]
+            removed = len(recipe["bags"]) < original_len
+
+            if removed:
+                store.save_recipe(recipe)
+
+                # Upload updated recipe to S3 if available
+                if self._s3_unlocked and self._s3_manager:
+                    try:
+                        self._s3_manager.upload_recipe_metadata(wiki_id, recipe)
+                    except Exception as e:
+                        print(f"[API] Failed to upload recipe to S3: {e}")
+
+            store.close()
+            return {"success": removed}
+        except Exception as e:
+            print(f"[API] Error removing bag from wiki: {e}")
+            return {"error": str(e)}
+
+    def reorder_recipe_bags(self, wiki_id: str, bag_order: list) -> dict:
+        """Reorder bags in a wiki's recipe.
+
+        Args:
+            wiki_id: Wiki UUID
+            bag_order: List of dicts with {bag_id, priority, is_writable}
+
+        Returns:
+            dict: Result
+        """
+        try:
+            wikis_dir = self.wiki_manager._get_wikis_dir()
+            store = TiddlerStore(wiki_id, wikis_dir)
+
+            recipe = store.get_recipe() or {"bags": [], "plugins": []}
+            recipe["bags"] = bag_order
+            store.save_recipe(recipe)
+
+            # Upload updated recipe to S3 if available
+            if self._s3_unlocked and self._s3_manager:
+                try:
+                    self._s3_manager.upload_recipe_metadata(wiki_id, recipe)
+                except Exception as e:
+                    print(f"[API] Failed to upload recipe to S3: {e}")
+
+            store.close()
+            return {"success": True}
+        except Exception as e:
+            print(f"[API] Error reordering bags: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return {"error": str(e)}
+
+    def delete_bag_global(self, bag_id: str) -> dict:
+        """Delete a bag globally (removes from all wikis' recipes and optionally from S3).
+
+        Args:
+            bag_id: Bag UUID
+
+        Returns:
+            dict: Result with success status
+        """
+        try:
+            wikis_dir = self.wiki_manager._get_wikis_dir()
+
+            # Remove from all wikis' recipes
+            wikis = self.wiki_manager.list_wikis()
+            for wiki in wikis:
+                try:
+                    wiki_id = wiki["id"]
+                    store = TiddlerStore(wiki_id, wikis_dir)
+
+                    recipe = store.get_recipe()
+                    if recipe:
+                        bags = recipe.get("bags", [])
+                        if any(b["bag_id"] == bag_id for b in bags):
+                            recipe["bags"] = [b for b in bags if b["bag_id"] != bag_id]
+                            store.save_recipe(recipe)
+                            print(f"[API] Removed bag {bag_id} from wiki {wiki_id}")
+
+                            # Upload updated recipe to S3
+                            if self._s3_unlocked and self._s3_manager:
+                                try:
+                                    self._s3_manager.upload_recipe_metadata(
+                                        wiki_id, recipe
+                                    )
+                                except Exception:
+                                    pass
+
+                    store.close()
+                except Exception as e:
+                    print(f"[API] Error removing bag from wiki {wiki['id']}: {e}")
+
+            # Remove from standalone bags registry
+            self.wiki_manager._remove_from_bags_registry(bag_id)
+
+            # Delete the bag from S3 if available
+            if self._s3_unlocked and self._s3_manager:
+                try:
+                    self._s3_manager.delete_bag(bag_id)
+                    print(f"[API] Deleted bag {bag_id} from S3")
+                except Exception as e:
+                    print(f"[API] Failed to delete bag from S3: {e}")
+
+            return {"success": True}
+        except Exception as e:
+            print(f"[API] Error deleting bag globally: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return {"success": False, "error": str(e)}
+
+    # =========================================================================
+    # Change Notification API Methods (Phase 6)
+    # =========================================================================
+
+    def get_unseen_changes(self, wiki_id: str) -> dict:
+        """Get unseen changes for a wiki.
+
+        Args:
+            wiki_id: Wiki UUID
+
+        Returns:
+            dict with change counts and details:
+            {
+                'total_count': int,
+                'tiddlers_added': list,
+                'tiddlers_modified': list,
+                'tiddlers_deleted': list
+            }
+        """
+        try:
+            wikis_dir = self.wiki_manager._get_wikis_dir()
+            store = TiddlerStore(wiki_id, wikis_dir)
+
+            changes = store.get_unseen_changes()
+            store.close()
+
+            # Aggregate by type
+            added = [c for c in changes if c["change_type"] == "added"]
+            modified = [c for c in changes if c["change_type"] == "modified"]
+            deleted = [c for c in changes if c["change_type"] == "deleted"]
+
+            return {
+                "total_count": len(changes),
+                "tiddlers_added": added,
+                "tiddlers_modified": modified,
+                "tiddlers_deleted": deleted,
+            }
+        except Exception as e:
+            print(f"[API] Error getting unseen changes: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return {
+                "total_count": 0,
+                "tiddlers_added": [],
+                "tiddlers_modified": [],
+                "tiddlers_deleted": [],
+            }
+
+    def mark_changes_seen(self, wiki_id: str) -> dict:
+        """Mark all changes as seen for a wiki.
+
+        Args:
+            wiki_id: Wiki UUID
+
+        Returns:
+            dict with success status
+        """
+        try:
+            wikis_dir = self.wiki_manager._get_wikis_dir()
+            store = TiddlerStore(wiki_id, wikis_dir)
+
+            store.mark_changes_seen()
+            store.close()
+
+            return {"success": True}
+        except Exception as e:
+            print(f"[API] Error marking changes seen: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return {"success": False, "error": str(e)}
 
     # =========================================================================
     # S3 Configuration API Methods

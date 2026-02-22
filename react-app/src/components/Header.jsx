@@ -1,7 +1,7 @@
 import React from 'react';
 import '../styles/Header.css';
 
-const Header = ({ onCreateNew, onOpenSettings, searchTerm, onSearchChange, s3Unlocked }) => {
+const Header = ({ onCreateNew, onOpenSettings, onOpenBagManager, searchTerm, onSearchChange, s3Unlocked }) => {
   return (
     <header className="header">
       <div className="header-content">
@@ -23,6 +23,17 @@ const Header = ({ onCreateNew, onOpenSettings, searchTerm, onSearchChange, s3Unl
               <path d="M9 17A8 8 0 1 0 9 1a8 8 0 0 0 0 16zM19 19l-4.35-4.35" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
             </svg>
           </div>
+
+          <button
+            className="btn btn-icon"
+            onClick={onOpenBagManager}
+            title="Manage Global Bags"
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+              <path d="M3 3h18v18H3V3z" stroke="currentColor" strokeWidth="2"/>
+              <path d="M8 3V1h8v2M3 8h18M3 13h18" stroke="currentColor" strokeWidth="2"/>
+            </svg>
+          </button>
 
           <button
             className={`btn btn-icon settings-btn ${s3Unlocked ? 'synced' : ''}`}

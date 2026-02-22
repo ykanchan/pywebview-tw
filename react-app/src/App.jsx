@@ -6,6 +6,10 @@ import EditWikiModal from './components/EditWikiModal';
 import Footer from './components/Footer';
 import S3Settings from './components/S3Settings';
 import MasterPasswordModal from './components/MasterPasswordModal';
+import BagManagementModal from './components/BagManagementModal';
+import GlobalBagManager from './components/GlobalBagManager';
+import ChangesModal from './components/ChangesModal';
+import Toast from './components/Toast';
 import './styles/App.css';
 
 function App() {
@@ -15,10 +19,17 @@ function App() {
   const [editingWiki, setEditingWiki] = useState(null);
   const [showS3Settings, setShowS3Settings] = useState(false);
   const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [showBagManagement, setShowBagManagement] = useState(false);
+  const [managingWiki, setManagingWiki] = useState(null);
+  const [showGlobalBagManager, setShowGlobalBagManager] = useState(false);
   const [s3Unlocked, setS3Unlocked] = useState(false);
   const [loading, setLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [error, setError] = useState(null);
+  const [showChangesModal, setShowChangesModal] = useState(false);
+  const [changeDetails, setChangeDetails] = useState(null);
+  const [currentWiki, setCurrentWiki] = useState(null);
+  const [toastMessage, setToastMessage] = useState(null);
 
   useEffect(() => {
     // Use pywebview event listener to wait for API to be ready
@@ -78,13 +89,40 @@ function App() {
       // Get wikis with S3 config info
       const wikiList = await window.pywebview.api.get_all_wikis_s3_config();
       console.log('[React] Received wiki list:', wikiList);
-      setWikis(wikiList);
+
+      // Fetch unseen changes for each wiki
+      const wikisWithChanges = await Promise.all(
+        wikiList.map(async (wiki) => {
+          try {
+            const changes = await window.pywebview.api.get_unseen_changes(wiki.id);
+            return { ...wiki, unseenChanges: changes.total_count || 0 };
+          } catch (err) {
+            console.error(`[React] Failed to get changes for ${wiki.id}:`, err);
+            return { ...wiki, unseenChanges: 0 };
+          }
+        })
+      );
+
+      setWikis(wikisWithChanges);
     } catch (error) {
       // Fallback to list_wikis if get_all_wikis_s3_config fails
       try {
         const wikiList = await window.pywebview.api.list_wikis();
         console.log('[React] Received wiki list (fallback):', wikiList);
-        setWikis(wikiList);
+
+        // Try to fetch unseen changes even in fallback mode
+        const wikisWithChanges = await Promise.all(
+          wikiList.map(async (wiki) => {
+            try {
+              const changes = await window.pywebview.api.get_unseen_changes(wiki.id);
+              return { ...wiki, unseenChanges: changes.total_count || 0 };
+            } catch (err) {
+              return { ...wiki, unseenChanges: 0 };
+            }
+          })
+        );
+
+        setWikis(wikisWithChanges);
       } catch (fallbackError) {
         console.error('[React] Failed to load wikis:', fallbackError);
         setError('Failed to load wikis. Please try again.');
@@ -150,13 +188,18 @@ function App() {
     try {
       setError(null);
       if (window.pywebview && window.pywebview.api) {
-        const result = await window.pywebview.api.open_wiki(wikiId);
+        // Check for unseen changes
+        const changes = await window.pywebview.api.get_unseen_changes(wikiId);
 
-        if (result.is_mobile) {
-          // Python handles everything via load_html()
-          console.log('[React] Mobile: Python loaded wiki via load_html()');
+        if (changes.total_count > 0) {
+          // Show changes modal
+          const wiki = wikis.find(w => w.id === wikiId);
+          setCurrentWiki(wiki);
+          setChangeDetails(changes);
+          setShowChangesModal(true);
         } else {
-          console.log('[React] Desktop: wiki opened in new window');
+          // Open directly
+          await openWikiDirect(wikiId);
         }
       } else {
         console.warn('PyWebView API not available');
@@ -165,6 +208,59 @@ function App() {
       console.error('Failed to open wiki:', error);
       setError('Failed to open wiki. Please try again.');
     }
+  };
+
+  const openWikiDirect = async (wikiId) => {
+    try {
+      const result = await window.pywebview.api.open_wiki(wikiId);
+
+      if (result.is_mobile) {
+        // Python handles everything via load_html()
+        console.log('[React] Mobile: Python loaded wiki via load_html()');
+      } else {
+        console.log('[React] Desktop: wiki opened in new window');
+      }
+
+      // Reload wikis to update unseen changes count
+      await loadWikis();
+    } catch (error) {
+      console.error('Failed to open wiki:', error);
+      setError('Failed to open wiki. Please try again.');
+    }
+  };
+
+  const handleDismissChangesAndOpen = async () => {
+    if (!currentWiki) return;
+
+    try {
+      // Mark changes as seen
+      await window.pywebview.api.mark_changes_seen(currentWiki.id);
+
+      // Close modal
+      setShowChangesModal(false);
+
+      // Show toast with notification
+      const totalChanges = changeDetails.total_count;
+      setToastMessage(
+        `${totalChanges} change${totalChanges !== 1 ? 's' : ''} detected - View details in $:/SyncOverrideLogs tiddler`
+      );
+
+      // Open wiki
+      await openWikiDirect(currentWiki.id);
+
+      // Clear state
+      setCurrentWiki(null);
+      setChangeDetails(null);
+    } catch (error) {
+      console.error('Failed to dismiss changes:', error);
+      setError('Failed to process changes. Please try again.');
+    }
+  };
+
+  const handleCancelChanges = () => {
+    setShowChangesModal(false);
+    setCurrentWiki(null);
+    setChangeDetails(null);
   };
 
   const handleDeleteWiki = async (wikiId) => {
@@ -184,6 +280,11 @@ function App() {
     }
   };
 
+  const handleManageBags = (wiki) => {
+    setManagingWiki(wiki);
+    setShowBagManagement(true);
+  };
+
   const filteredWikis = wikis.filter(wiki =>
     wiki.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
     (wiki.description && wiki.description.toLowerCase().includes(searchTerm.toLowerCase()))
@@ -194,6 +295,7 @@ function App() {
       <Header
         onCreateNew={() => setShowCreateForm(true)}
         onOpenSettings={() => setShowS3Settings(true)}
+        onOpenBagManager={() => setShowGlobalBagManager(true)}
         searchTerm={searchTerm}
         onSearchChange={setSearchTerm}
         s3Unlocked={s3Unlocked}
@@ -244,11 +346,45 @@ function App() {
         />
       )}
 
+      {showBagManagement && managingWiki && (
+        <BagManagementModal
+          wiki={managingWiki}
+          onClose={() => {
+            setShowBagManagement(false);
+            setManagingWiki(null);
+          }}
+        />
+      )}
+
+      {showGlobalBagManager && (
+        <GlobalBagManager
+          onClose={() => setShowGlobalBagManager(false)}
+        />
+      )}
+
+      {showChangesModal && currentWiki && changeDetails && (
+        <ChangesModal
+          wiki={currentWiki}
+          changes={changeDetails}
+          onDismiss={handleDismissChangesAndOpen}
+          onCancel={handleCancelChanges}
+        />
+      )}
+
+      {toastMessage && (
+        <Toast
+          message={toastMessage}
+          duration={10000}
+          onDismiss={() => setToastMessage(null)}
+        />
+      )}
+
       <WikiList
         wikis={filteredWikis}
         onOpenWiki={handleOpenWiki}
         onDeleteWiki={handleDeleteWiki}
         onEditWiki={handleEditWiki}
+        onManageBags={handleManageBags}
         loading={loading}
       />
 
