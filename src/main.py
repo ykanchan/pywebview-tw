@@ -18,6 +18,7 @@ from api.wiki_manager import WikiManager
 from api.window_manager import WindowManager
 from api.tiddler_store import TiddlerStore
 from api.credential_manager import CredentialManager
+from api.bag_recipe_manager import BagRecipeManager
 from api.s3_sync_manager import (
     S3SyncManager,
     NetworkError,
@@ -45,6 +46,8 @@ class WikiWindowAPI:
         window_manager: WindowManager,
         s3_manager: Optional[S3SyncManager] = None,
         credential_manager: Optional[CredentialManager] = None,
+        bag_recipe_manager: Optional[BagRecipeManager] = None,
+        recipe_id: Optional[str] = None,
     ):
         """Initialize API for a specific wiki window.
 
@@ -55,17 +58,33 @@ class WikiWindowAPI:
             window_manager: WindowManager instance for rebake/reload
             s3_manager: Optional S3SyncManager for cloud sync
             credential_manager: Optional CredentialManager for S3 config
+            bag_recipe_manager: Optional BagRecipeManager for bag/recipe operations
+            recipe_id: Optional recipe ID associated with this wiki
         """
         self.wiki_id = wiki_id
         self.wiki_manager = wiki_manager
         self._window_manager = window_manager
         self._s3_manager = s3_manager
         self._credential_manager = credential_manager
+        self._bag_recipe_manager = bag_recipe_manager
+        self._recipe_id = recipe_id
         self._window = None  # Will be set after window creation
 
         # Initialize TiddlerStore for this wiki (private to avoid PyWebView serialization issues)
         self._tiddler_store = TiddlerStore(wiki_id, Path(wiki_dir))
         print(f"[WikiWindowAPI] Initialized TiddlerStore for wiki {wiki_id}")
+
+        # Cache recipe bag info for quick lookup
+        self._writable_bag_id: Optional[str] = None
+        self._recipe_bag_ids_ordered: list[str] = []
+        if bag_recipe_manager and recipe_id:
+            try:
+                self._writable_bag_id = bag_recipe_manager.get_writable_bag(recipe_id)
+                ordered = bag_recipe_manager.get_recipe_bags_ordered(recipe_id)
+                self._recipe_bag_ids_ordered = [e['bag_id'] for e in ordered]
+                print(f"[WikiWindowAPI] Recipe {recipe_id}: writable_bag={self._writable_bag_id[:8]}, bags={len(self._recipe_bag_ids_ordered)}")
+            except ValueError as e:
+                print(f"[WikiWindowAPI] Warning: recipe lookup failed: {e}")
 
         # Debounced rebake state — triggered when plugin/theme/rawmarkup tiddlers change
         self._rebake_timer: Optional[threading.Timer] = None
@@ -247,23 +266,61 @@ class WikiWindowAPI:
             raise
 
     def put_tiddler(self, title: str, tiddler_json: str) -> dict:
-        """Create or update a tiddler.
+        """Create or update a tiddler (bag-aware).
+
+        If bags/recipes are configured:
+        1. Look up which bag currently owns this title (if exists)
+        2. If new: assign to writable (top-priority) bag
+        3. Enforce readonly — reject if target bag is not writable
+        4. Store in bag_tiddlers table
+        5. Update cascade (tiddlers table)
 
         Args:
             title: Tiddler title
             tiddler_json: Tiddler data as JSON string (from TiddlyWiki's getTiddlerAsJson)
 
         Returns:
-            dict: Response indicating success
+            dict: Response with success status and adaptorInfo
         """
         try:
             print(f"[WikiWindowAPI] put_tiddler called: {title}")
 
             # Sync history tiddler is local-only — skip sync callback
             source = "conflict" if title == "$:/SyncOverwriteLog" else "tiddlywiki"
-            result = self._tiddler_store.put_tiddler(title, tiddler_json, source=source)
 
-            return result
+            if self._bag_recipe_manager and self._recipe_id and self._writable_bag_id:
+                # Bag-aware path
+                existing_bag = self._tiddler_store.find_bag_for_tiddler(
+                    title, self._recipe_bag_ids_ordered
+                )
+
+                if existing_bag:
+                    # Tiddler exists — check if its bag is writable
+                    if existing_bag != self._writable_bag_id:
+                        # Readonly bag — create override in writable bag
+                        print(f"[WikiWindowAPI] Tiddler '{title}' in readonly bag {existing_bag[:8]}, creating override in writable bag")
+                    target_bag = self._writable_bag_id
+                else:
+                    # New tiddler — goes to writable bag
+                    target_bag = self._writable_bag_id
+
+                # Store in bag_tiddlers
+                self._tiddler_store.put_bag_tiddler(
+                    target_bag, title, tiddler_json, source=source
+                )
+
+                # Update cascade for this title
+                self._recompute_cascade_for_title(title)
+
+                return {
+                    "success": True,
+                    "adaptorInfo": {"bag": target_bag}
+                }
+            else:
+                # Legacy path — no bag context
+                result = self._tiddler_store.put_tiddler(title, tiddler_json, source=source)
+                return result
+
         except Exception as e:
             print(f"[WikiWindowAPI] Error putting tiddler: {e}")
             import traceback
@@ -272,27 +329,57 @@ class WikiWindowAPI:
             raise
 
     def delete_tiddler(self, title: str) -> dict:
-        """Delete a tiddler.
+        """Delete a tiddler (bag-aware with cascade reveal).
+
+        If bags/recipes are configured:
+        1. Find which bag owns this title (highest priority first)
+        2. Enforce readonly — reject if that bag is not writable
+        3. Delete from bag_tiddlers
+        4. Recompute cascade — if same title exists in lower-priority bag, it gets revealed
 
         Args:
             title: Tiddler title
 
         Returns:
-            dict: Response indicating success
+            dict: Response indicating success, with optional reveal info
         """
         try:
             print(f"[WikiWindowAPI] delete_tiddler called: {title}")
 
-            # Sync history tiddler is local-only — skip sync callback
             source = "conflict" if title == "$:/SyncOverwriteLog" else "tiddlywiki"
-            deleted = self._tiddler_store.delete_tiddler(title, source=source)
 
-            if deleted:
-                print(f"[WikiWindowAPI] Deleted tiddler: {title}")
+            if self._bag_recipe_manager and self._recipe_id and self._writable_bag_id:
+                # Bag-aware path
+                owning_bag = self._tiddler_store.find_bag_for_tiddler(
+                    title, self._recipe_bag_ids_ordered
+                )
+
+                if not owning_bag:
+                    print(f"[WikiWindowAPI] Tiddler not found in any bag: {title}")
+                    # Still delete from tiddlers table if present
+                    self._tiddler_store.delete_tiddler(title, source=source)
+                    return {"status": "success"}
+
+                if owning_bag != self._writable_bag_id:
+                    print(f"[WikiWindowAPI] Cannot delete '{title}' — belongs to readonly bag {owning_bag[:8]}")
+                    return {"status": "error", "error": "readonly", "message": f"Cannot delete: tiddler belongs to a readonly bag"}
+
+                # Delete from writable bag
+                self._tiddler_store.delete_bag_tiddler(owning_bag, title, source=source)
+
+                # Recompute cascade — may reveal lower-priority version
+                self._recompute_cascade_for_title(title)
+
+                return {"status": "success"}
             else:
-                print(f"[WikiWindowAPI] Tiddler not found (already deleted?): {title}")
+                # Legacy path
+                deleted = self._tiddler_store.delete_tiddler(title, source=source)
+                if deleted:
+                    print(f"[WikiWindowAPI] Deleted tiddler: {title}")
+                else:
+                    print(f"[WikiWindowAPI] Tiddler not found (already deleted?): {title}")
+                return {"status": "success"}
 
-            return {"status": "success"}
         except Exception as e:
             print(f"[WikiWindowAPI] Error deleting tiddler: {e}")
             import traceback
@@ -323,32 +410,34 @@ class WikiWindowAPI:
 
         print(f"[WikiWindowAPI] Initializing S3 sync for wiki {self.wiki_id}")
 
-        # Create SyncCoordinator with callbacks
-        # Note: No poll_interval - sync is driven by TiddlyWiki's syncer via get_updated_tiddlers()
+        # Create SyncCoordinator with callbacks and bag/recipe context
         self._sync_coordinator = SyncCoordinator(
             wiki_id=self.wiki_id,
             tiddler_store=self._tiddler_store,
             s3_manager=self._s3_manager,
+            bag_recipe_manager=self._bag_recipe_manager,
+            recipe_id=self._recipe_id,
             on_status_change=self._push_status_to_tiddlywiki,
             on_notification=self._push_notification_to_tiddlywiki,
             on_sync_log=self._push_sync_log_to_tiddlywiki,
         )
-        print(f"[WikiWindowAPI] SyncCoordinator created (driven by TiddlyWiki syncer)")
+        print(f"[WikiWindowAPI] SyncCoordinator created (bag-aware, driven by TiddlyWiki syncer)")
 
-    def _on_tiddler_change(self, event: str, title: str, data: Optional[str] = None):
+    def _on_tiddler_change(self, event: str, title: str, data: Optional[str] = None, bag_id: Optional[str] = None):
         """Handle tiddler change events for S3 sync and plugin rebake.
 
         Args:
             event: 'put' or 'delete'
             title: Tiddler title
             data: Tiddler JSON data (for 'put')
+            bag_id: Bag UUID this change belongs to (for bag-aware sync)
         """
         print(
-            f"[WikiWindowAPI] _on_tiddler_change called: event={event}, title={title}"
+            f"[WikiWindowAPI] _on_tiddler_change called: event={event}, title={title}, bag_id={bag_id}"
         )
         if self._sync_coordinator:
             print(f"[WikiWindowAPI] Queuing S3 push for: {title}")
-            self._sync_coordinator.queue_push(title, event, data)
+            self._sync_coordinator.queue_push(title, event, data, bag_id=bag_id)
 
             # If an overwrite was logged, push the log tiddler to TiddlyWiki immediately
             if self._sync_coordinator._overwrite_log_dirty:
@@ -379,6 +468,82 @@ class WikiWindowAPI:
         if is_plugin:
             print(f"[WikiWindowAPI] Plugin tiddler changed, scheduling rebake: {title}")
             self._schedule_rebake()
+
+    # =========================================================================
+    # Bag/Recipe Cascade Methods
+    # =========================================================================
+
+    def _recompute_cascade_for_title(self, title: str):
+        """Recompute cascade for a single title and update the tiddlers table.
+
+        After a put or delete on a bag_tiddler, this determines the winning
+        version across all bags and updates the materialized tiddlers table.
+
+        Args:
+            title: Tiddler title to recompute
+        """
+        if not self._bag_recipe_manager or not self._recipe_id:
+            return
+
+        bag_contents = self._tiddler_store.get_bag_contents_for_recipe(
+            self._recipe_bag_ids_ordered
+        )
+
+        winner = self._bag_recipe_manager.resolve_cascade_for_title(
+            self._recipe_id, title, bag_contents
+        )
+
+        with self._tiddler_store.db_lock:
+            cursor = self._tiddler_store.db_conn.cursor()
+            if winner:
+                bag_id, tiddler_json = winner
+                cursor.execute(
+                    """
+                    INSERT INTO tiddlers (title, tiddler_data)
+                    VALUES (?, json(?))
+                    ON CONFLICT(title) DO UPDATE SET
+                        tiddler_data = json(excluded.tiddler_data)
+                    """,
+                    (title, tiddler_json),
+                )
+                print(f"[WikiWindowAPI] Cascade: '{title}' winner from bag {bag_id[:8]}")
+            else:
+                cursor.execute("DELETE FROM tiddlers WHERE title = ?", (title,))
+                print(f"[WikiWindowAPI] Cascade: '{title}' removed (no winner)")
+            self._tiddler_store.db_conn.commit()
+
+    def get_wiki_bags(self) -> list:
+        """Get bags in this wiki's recipe with names, priorities, and writable status.
+
+        Returns:
+            list of dicts: [{"bag_id", "name", "description", "priority", "writable"}, ...]
+        """
+        if not self._bag_recipe_manager or not self._recipe_id:
+            return []
+
+        try:
+            return self._bag_recipe_manager.get_recipe_bag_details(self._recipe_id)
+        except ValueError:
+            return []
+
+    def get_tiddler_info(self, title: str) -> dict:
+        """Get bag info for a tiddler (used by TiddlyWiki's adaptorInfo).
+
+        Args:
+            title: Tiddler title
+
+        Returns:
+            dict with bag info: {"bag": bag_id} or empty dict
+        """
+        if not self._recipe_bag_ids_ordered:
+            return {}
+
+        bag_id = self._tiddler_store.find_bag_for_tiddler(
+            title, self._recipe_bag_ids_ordered
+        )
+        if bag_id:
+            return {"bag": bag_id}
+        return {}
 
     # =========================================================================
     # Debounced Rebake — auto-rebuild HTML when plugins change
@@ -803,6 +968,11 @@ class MultiWikiApp:
         # Initialize managers
         self.wiki_manager = WikiManager(self._base_path_str)
 
+        # BagRecipeManager uses the same metadata file as WikiManager
+        self._bag_recipe_manager = BagRecipeManager(
+            Path(self._base_path_str) / "app" / "data" / "wikis.json"
+        )
+
         # Read base TiddlyWiki HTML template (keep original relative paths)
         self._base_html = self.wiki_manager.get_base_html()
 
@@ -891,7 +1061,9 @@ class MultiWikiApp:
             print(
                 f"[API] create_wiki called: name='{name}', description='{description}'"
             )
-            wiki_data = self.wiki_manager.create_wiki(name, description)
+            wiki_data = self.wiki_manager.create_wiki(
+                name, description, bag_recipe_manager=self._bag_recipe_manager
+            )
             print(f"[API] Created wiki: {wiki_data['name']} (ID: {wiki_data['id']})")
 
             # Auto-enable S3 sync for new wikis if S3 is configured and unlocked
@@ -993,6 +1165,9 @@ class MultiWikiApp:
             # Get baked wiki HTML (from cache or via hidden boot)
             wiki_html = self._get_or_bake_wiki_html(wiki_id)
 
+            # Get recipe_id for this wiki
+            recipe_id = wiki.get("recipe_id")
+
             # Detect platform
             is_android_env = (
                 os.environ.get("ANDROID_ARGUMENT") is not None
@@ -1014,6 +1189,8 @@ class MultiWikiApp:
                     self.window_manager,
                     s3_manager=self._s3_manager if self._s3_unlocked else None,
                     credential_manager=self._credential_manager,
+                    bag_recipe_manager=self._bag_recipe_manager,
+                    recipe_id=recipe_id,
                 )
 
                 self.window_manager.load_wiki_html_in_window(
@@ -1039,6 +1216,8 @@ class MultiWikiApp:
                     self.window_manager,
                     s3_manager=self._s3_manager if self._s3_unlocked else None,
                     credential_manager=self._credential_manager,
+                    bag_recipe_manager=self._bag_recipe_manager,
+                    recipe_id=recipe_id,
                 )
 
                 self.window_manager.create_wiki_window(
@@ -1233,6 +1412,156 @@ class MultiWikiApp:
         if self._mobile_wiki_api:
             return self._mobile_wiki_api.get_conflict_count()
         return {"notification_count": 0}
+
+    # =========================================================================
+    # Bag & Recipe API Methods
+    # =========================================================================
+
+    def list_bags(self) -> list:
+        """List all bags.
+
+        Returns:
+            list: List of bag metadata dicts
+        """
+        return self._bag_recipe_manager.list_bags()
+
+    def create_bag(self, name: str, description: str = "") -> dict:
+        """Create a new bag.
+
+        Args:
+            name: Bag name
+            description: Optional description
+
+        Returns:
+            dict: Bag metadata
+        """
+        try:
+            return self._bag_recipe_manager.create_bag(name, description)
+        except Exception as e:
+            print(f"[API] Error creating bag: {e}")
+            raise
+
+    def delete_bag(self, bag_id: str) -> bool:
+        """Delete a bag.
+
+        Args:
+            bag_id: UUID of the bag
+
+        Returns:
+            bool: True if deleted
+        """
+        try:
+            return self._bag_recipe_manager.delete_bag(bag_id)
+        except Exception as e:
+            print(f"[API] Error deleting bag: {e}")
+            raise
+
+    def list_recipes(self) -> list:
+        """List all recipes.
+
+        Returns:
+            list: List of recipe metadata dicts
+        """
+        return self._bag_recipe_manager.list_recipes()
+
+    def create_recipe(self, name: str, description: str = "", bag_entries: list = None) -> dict:
+        """Create a new recipe.
+
+        Args:
+            name: Recipe name
+            description: Optional description
+            bag_entries: Optional list of {"bag_id": str, "priority": int} dicts
+
+        Returns:
+            dict: Recipe metadata
+        """
+        try:
+            return self._bag_recipe_manager.create_recipe(name, description, bag_entries)
+        except Exception as e:
+            print(f"[API] Error creating recipe: {e}")
+            raise
+
+    def delete_recipe(self, recipe_id: str) -> bool:
+        """Delete a recipe.
+
+        Args:
+            recipe_id: UUID of the recipe
+
+        Returns:
+            bool: True if deleted
+        """
+        try:
+            return self._bag_recipe_manager.delete_recipe(recipe_id)
+        except Exception as e:
+            print(f"[API] Error deleting recipe: {e}")
+            raise
+
+    def update_recipe(self, recipe_id: str, name: str = None, description: str = None) -> dict:
+        """Update recipe metadata.
+
+        Args:
+            recipe_id: UUID of the recipe
+            name: New name (optional)
+            description: New description (optional)
+
+        Returns:
+            dict: Updated recipe metadata
+        """
+        try:
+            return self._bag_recipe_manager.update_recipe(recipe_id, name, description)
+        except Exception as e:
+            print(f"[API] Error updating recipe: {e}")
+            raise
+
+    def add_bag_to_recipe(self, recipe_id: str, bag_id: str, priority: int) -> dict:
+        """Add a bag to a recipe.
+
+        Args:
+            recipe_id: UUID of the recipe
+            bag_id: UUID of the bag
+            priority: Priority level (higher = wins cascade)
+
+        Returns:
+            dict: Updated recipe metadata
+        """
+        try:
+            return self._bag_recipe_manager.add_bag_to_recipe(recipe_id, bag_id, priority)
+        except Exception as e:
+            print(f"[API] Error adding bag to recipe: {e}")
+            raise
+
+    def remove_bag_from_recipe(self, recipe_id: str, bag_id: str) -> dict:
+        """Remove a bag from a recipe.
+
+        Args:
+            recipe_id: UUID of the recipe
+            bag_id: UUID of the bag
+
+        Returns:
+            dict: Updated recipe metadata
+        """
+        try:
+            return self._bag_recipe_manager.remove_bag_from_recipe(recipe_id, bag_id)
+        except Exception as e:
+            print(f"[API] Error removing bag from recipe: {e}")
+            raise
+
+    def get_recipe_details(self, recipe_id: str) -> dict:
+        """Get detailed recipe info including bag details.
+
+        Args:
+            recipe_id: UUID of the recipe
+
+        Returns:
+            dict: Recipe with bag details
+        """
+        try:
+            recipe = self._bag_recipe_manager.get_recipe(recipe_id)
+            bags = self._bag_recipe_manager.get_recipe_bag_details(recipe_id)
+            return {**recipe, "bag_details": bags}
+        except Exception as e:
+            print(f"[API] Error getting recipe details: {e}")
+            raise
 
     # =========================================================================
     # S3 Configuration API Methods

@@ -93,18 +93,42 @@ class TiddlerStore:
                 """
             )
 
+            # Bag-level tiddler storage for recipe cascade resolution.
+            # Each row is a tiddler belonging to a specific bag.
+            # The main `tiddlers` table holds the post-cascade "active" tiddlers.
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bag_tiddlers (
+                    bag_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    tiddler_data JSON NOT NULL,
+                    PRIMARY KEY (bag_id, title)
+                )
+                """
+            )
+
+            cursor.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_bag_tiddlers_title
+                ON bag_tiddlers(title)
+                """
+            )
+
             # S3 sync tables
 
-            # Track S3 object ETags for efficient change detection
+            # Track S3 object ETags for efficient change detection.
+            # Compound PK (bag_id, title_hash) since tiddlers are stored per-bag on S3.
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS s3_etag_cache (
-                    title_hash TEXT PRIMARY KEY,
+                    bag_id TEXT NOT NULL DEFAULT '',
+                    title_hash TEXT NOT NULL,
                     title TEXT NOT NULL,
                     local_etag TEXT,
                     remote_etag TEXT,
                     last_sync_time TEXT,
-                    sync_status TEXT DEFAULT 'synced'
+                    sync_status TEXT DEFAULT 'synced',
+                    PRIMARY KEY (bag_id, title_hash)
                 )
                 """
             )
@@ -116,18 +140,20 @@ class TiddlerStore:
                 """
             )
 
-            # Queue for offline changes to sync when back online
+            # Queue for offline changes to sync when back online.
+            # bag_id identifies which bag on S3 to push to.
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS offline_queue (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bag_id TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL,
                     operation TEXT NOT NULL,
                     tiddler_data JSON,
                     queued_at TEXT NOT NULL,
                     retry_count INTEGER DEFAULT 0,
                     last_error TEXT,
-                    UNIQUE(title, operation)
+                    UNIQUE(bag_id, title, operation)
                 )
                 """
             )
@@ -570,6 +596,193 @@ class TiddlerStore:
         print(f"[TiddlerStore] HTML cache cleared for wiki {self.wiki_id}")
 
     # =========================================================================
+    # Bag Tiddler Methods (for recipe cascade resolution)
+    # =========================================================================
+
+    def put_bag_tiddler(
+        self, bag_id: str, title: str, tiddler_json: str, source: str = 'tiddlywiki'
+    ) -> dict:
+        """Store a tiddler in a specific bag.
+
+        Args:
+            bag_id: UUID of the bag
+            title: Tiddler title
+            tiddler_json: Tiddler data as JSON string
+            source: Where this change originated ('tiddlywiki', 's3', 'cascade')
+
+        Returns:
+            dict: Success status
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO bag_tiddlers (bag_id, title, tiddler_data)
+                VALUES (?, ?, json(?))
+                ON CONFLICT(bag_id, title) DO UPDATE SET
+                    tiddler_data = json(excluded.tiddler_data)
+                """,
+                (bag_id, title, tiddler_json),
+            )
+            self.db_conn.commit()
+
+        print(f"[TiddlerStore] Saved bag tiddler: {title} in bag {bag_id[:8]} (source: {source})")
+
+        # Trigger sync callbacks for tiddlywiki-originated changes
+        if source == 'tiddlywiki':
+            self._trigger_sync_callbacks('put', title, tiddler_json, bag_id=bag_id)
+
+        return {"success": True}
+
+    def get_bag_tiddler(self, bag_id: str, title: str) -> Optional[str]:
+        """Get a tiddler from a specific bag.
+
+        Args:
+            bag_id: UUID of the bag
+            title: Tiddler title
+
+        Returns:
+            str: Tiddler data as JSON string, or None if not found
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                "SELECT tiddler_data FROM bag_tiddlers WHERE bag_id = ? AND title = ?",
+                (bag_id, title),
+            )
+            row = cursor.fetchone()
+            return row[0] if row else None
+
+    def delete_bag_tiddler(
+        self, bag_id: str, title: str, source: str = 'tiddlywiki'
+    ) -> bool:
+        """Delete a tiddler from a specific bag.
+
+        Args:
+            bag_id: UUID of the bag
+            title: Tiddler title
+            source: Where this change originated ('tiddlywiki', 's3')
+
+        Returns:
+            bool: True if tiddler was deleted
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                "DELETE FROM bag_tiddlers WHERE bag_id = ? AND title = ?",
+                (bag_id, title),
+            )
+            self.db_conn.commit()
+            deleted = cursor.rowcount > 0
+
+        if deleted:
+            print(f"[TiddlerStore] Deleted bag tiddler: {title} from bag {bag_id[:8]} (source: {source})")
+            if source == 'tiddlywiki':
+                self._trigger_sync_callbacks('delete', title, bag_id=bag_id)
+
+        return deleted
+
+    def get_all_bag_tiddlers(self, bag_id: str) -> list[dict]:
+        """Get all tiddlers in a specific bag.
+
+        Args:
+            bag_id: UUID of the bag
+
+        Returns:
+            list: List of {"title": str, "tiddler_data": str} dicts
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            cursor.execute(
+                "SELECT title, tiddler_data FROM bag_tiddlers WHERE bag_id = ?",
+                (bag_id,),
+            )
+            rows = cursor.fetchall()
+
+        return [{"title": row[0], "tiddler_data": row[1]} for row in rows]
+
+    def get_bag_contents_for_recipe(self, bag_ids: list[str]) -> dict[str, dict[str, str]]:
+        """Get all tiddlers for multiple bags, structured for cascade resolution.
+
+        Args:
+            bag_ids: List of bag UUIDs
+
+        Returns:
+            dict: {bag_id: {title: tiddler_json_str, ...}, ...}
+        """
+        result = {bag_id: {} for bag_id in bag_ids}
+
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            placeholders = ",".join("?" for _ in bag_ids)
+            cursor.execute(
+                f"SELECT bag_id, title, tiddler_data FROM bag_tiddlers WHERE bag_id IN ({placeholders})",
+                bag_ids,
+            )
+            rows = cursor.fetchall()
+
+        for bag_id, title, tiddler_data in rows:
+            result[bag_id][title] = tiddler_data
+
+        return result
+
+    def apply_cascade(self, cascade_result: list[tuple[str, str, str]]):
+        """Replace the tiddlers table with cascade resolution results.
+
+        The tiddlers table acts as a materialized view of the cascade.
+        TiddlyWiki reads from this table unchanged.
+
+        Args:
+            cascade_result: List of (bag_id, title, tiddler_json) tuples
+                           from BagRecipeManager.resolve_cascade()
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+
+            # Replace all tiddlers atomically
+            cursor.execute("DELETE FROM tiddlers")
+
+            for bag_id, title, tiddler_json in cascade_result:
+                cursor.execute(
+                    """
+                    INSERT INTO tiddlers (title, tiddler_data)
+                    VALUES (?, json(?))
+                    """,
+                    (title, tiddler_json),
+                )
+
+            self.db_conn.commit()
+
+        print(f"[TiddlerStore] Applied cascade: {len(cascade_result)} tiddlers in materialized view")
+
+    def find_bag_for_tiddler(self, title: str, recipe_bag_ids_ordered: list[str]) -> Optional[str]:
+        """Find which bag owns a tiddler, respecting recipe priority order.
+
+        Searches bags from highest to lowest priority (reverse order)
+        to find the winning bag for a given title.
+
+        Args:
+            title: Tiddler title
+            recipe_bag_ids_ordered: Bag IDs ordered by priority ascending
+                                    (lowest first, highest last — as returned
+                                    by BagRecipeManager.get_recipe_bags_ordered)
+
+        Returns:
+            str: bag_id of the owning bag, or None if not found in any bag
+        """
+        with self.db_lock:
+            cursor = self.db_conn.cursor()
+            # Search highest priority first
+            for bag_id in reversed(recipe_bag_ids_ordered):
+                cursor.execute(
+                    "SELECT 1 FROM bag_tiddlers WHERE bag_id = ? AND title = ?",
+                    (bag_id, title),
+                )
+                if cursor.fetchone():
+                    return bag_id
+        return None
+
+    # =========================================================================
     # Sync Callback Methods
     # =========================================================================
 
@@ -599,7 +812,7 @@ class TiddlerStore:
         ]
 
     def _trigger_sync_callbacks(
-        self, event: str, title: str, data: Optional[str] = None
+        self, event: str, title: str, data: Optional[str] = None, bag_id: Optional[str] = None
     ):
         """Trigger registered sync callbacks.
 
@@ -607,6 +820,7 @@ class TiddlerStore:
             event: The event type ('put' or 'delete')
             title: The tiddler title
             data: The tiddler data (for 'put' events)
+            bag_id: The bag ID this tiddler belongs to (for bag-aware sync)
         """
         # Skip phantom tiddlers - they should not be synced to S3
         if title.startswith('$:/DeletedTiddlers/'):
@@ -618,12 +832,16 @@ class TiddlerStore:
             print(f"[TiddlerStore] Skipping sync callback for conflict tiddler: {title}")
             return
 
-        print(f"[TiddlerStore] _trigger_sync_callbacks: event={event}, title={title}, num_callbacks={len(self._sync_callbacks)}")
+        print(f"[TiddlerStore] _trigger_sync_callbacks: event={event}, title={title}, bag_id={bag_id}, num_callbacks={len(self._sync_callbacks)}")
         for callback, events in self._sync_callbacks:
             if 'all' in events or event in events:
                 try:
                     print(f"[TiddlerStore] Invoking callback for: {title}")
-                    callback(event, title, data)
+                    # Only pass bag_id when set, to avoid breaking existing callbacks
+                    if bag_id is not None:
+                        callback(event, title, data, bag_id=bag_id)
+                    else:
+                        callback(event, title, data)
                 except Exception as e:
                     print(f"[TiddlerStore] Sync callback error: {e}")
                     import traceback
@@ -645,11 +863,12 @@ class TiddlerStore:
         """
         return hashlib.sha256(title.encode('utf-8')).hexdigest()
 
-    def get_etag_cache(self, title: str) -> Optional[dict]:
+    def get_etag_cache(self, title: str, bag_id: str = '') -> Optional[dict]:
         """Get cached ETag info for a tiddler.
 
         Args:
             title: Tiddler title
+            bag_id: Bag UUID (empty string for legacy/non-bag context)
 
         Returns:
             dict with cache info, or None if not cached
@@ -660,22 +879,23 @@ class TiddlerStore:
             cursor = self.db_conn.cursor()
             cursor.execute(
                 """
-                SELECT title_hash, title, local_etag, remote_etag,
+                SELECT bag_id, title_hash, title, local_etag, remote_etag,
                        last_sync_time, sync_status
-                FROM s3_etag_cache WHERE title_hash = ?
+                FROM s3_etag_cache WHERE bag_id = ? AND title_hash = ?
                 """,
-                (title_hash,)
+                (bag_id, title_hash)
             )
             row = cursor.fetchone()
 
             if row:
                 return {
-                    "title_hash": row[0],
-                    "title": row[1],
-                    "local_etag": row[2],
-                    "remote_etag": row[3],
-                    "last_sync_time": row[4],
-                    "sync_status": row[5]
+                    "bag_id": row[0],
+                    "title_hash": row[1],
+                    "title": row[2],
+                    "local_etag": row[3],
+                    "remote_etag": row[4],
+                    "last_sync_time": row[5],
+                    "sync_status": row[6]
                 }
             return None
 
@@ -684,7 +904,8 @@ class TiddlerStore:
         title: str,
         local_etag: Optional[str] = None,
         remote_etag: Optional[str] = None,
-        sync_status: str = 'synced'
+        sync_status: str = 'synced',
+        bag_id: str = ''
     ):
         """Update ETag cache for a tiddler.
 
@@ -693,6 +914,7 @@ class TiddlerStore:
             local_etag: ETag after local upload to S3
             remote_etag: ETag from S3 listing
             sync_status: 'synced', 'pending_push', 'pending_pull', 'conflict'
+            bag_id: Bag UUID (empty string for legacy/non-bag context)
         """
         title_hash = self.title_to_hash(title)
         now = datetime.utcnow().isoformat() + 'Z'
@@ -701,62 +923,80 @@ class TiddlerStore:
             cursor = self.db_conn.cursor()
             cursor.execute(
                 """
-                INSERT INTO s3_etag_cache (title_hash, title, local_etag, remote_etag,
+                INSERT INTO s3_etag_cache (bag_id, title_hash, title, local_etag, remote_etag,
                                           last_sync_time, sync_status)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(title_hash) DO UPDATE SET
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bag_id, title_hash) DO UPDATE SET
                     local_etag = COALESCE(?, local_etag),
                     remote_etag = COALESCE(?, remote_etag),
                     last_sync_time = ?,
                     sync_status = ?
                 """,
-                (title_hash, title, local_etag, remote_etag, now, sync_status,
+                (bag_id, title_hash, title, local_etag, remote_etag, now, sync_status,
                  local_etag, remote_etag, now, sync_status)
             )
             self.db_conn.commit()
 
-    def get_all_etag_cache(self) -> dict:
-        """Get all cached ETags as a dict mapping title_hash to info.
+    def get_all_etag_cache(self, bag_id: Optional[str] = None) -> dict:
+        """Get cached ETags, optionally filtered by bag.
+
+        Args:
+            bag_id: If provided, only return ETags for this bag.
+                    If None, return all ETags.
 
         Returns:
-            dict: {title_hash: {title, local_etag, remote_etag, ...}, ...}
+            dict: {title_hash: {bag_id, title, local_etag, remote_etag, ...}, ...}
+                  Note: when bag_id is None, keys may collide if same title_hash
+                  exists in multiple bags. Use bag-scoped queries for bag-aware sync.
         """
         with self.db_lock:
             cursor = self.db_conn.cursor()
-            cursor.execute(
-                """
-                SELECT title_hash, title, local_etag, remote_etag,
-                       last_sync_time, sync_status
-                FROM s3_etag_cache
-                """
-            )
+            if bag_id is not None:
+                cursor.execute(
+                    """
+                    SELECT bag_id, title_hash, title, local_etag, remote_etag,
+                           last_sync_time, sync_status
+                    FROM s3_etag_cache WHERE bag_id = ?
+                    """,
+                    (bag_id,)
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT bag_id, title_hash, title, local_etag, remote_etag,
+                           last_sync_time, sync_status
+                    FROM s3_etag_cache
+                    """
+                )
             rows = cursor.fetchall()
 
             return {
-                row[0]: {
-                    "title_hash": row[0],
-                    "title": row[1],
-                    "local_etag": row[2],
-                    "remote_etag": row[3],
-                    "last_sync_time": row[4],
-                    "sync_status": row[5]
+                row[1]: {
+                    "bag_id": row[0],
+                    "title_hash": row[1],
+                    "title": row[2],
+                    "local_etag": row[3],
+                    "remote_etag": row[4],
+                    "last_sync_time": row[5],
+                    "sync_status": row[6]
                 }
                 for row in rows
             }
 
-    def delete_etag_cache(self, title: str):
+    def delete_etag_cache(self, title: str, bag_id: str = ''):
         """Delete ETag cache entry for a tiddler.
 
         Args:
             title: Tiddler title
+            bag_id: Bag UUID (empty string for legacy/non-bag context)
         """
         title_hash = self.title_to_hash(title)
 
         with self.db_lock:
             cursor = self.db_conn.cursor()
             cursor.execute(
-                "DELETE FROM s3_etag_cache WHERE title_hash = ?",
-                (title_hash,)
+                "DELETE FROM s3_etag_cache WHERE bag_id = ? AND title_hash = ?",
+                (bag_id, title_hash)
             )
             self.db_conn.commit()
 
@@ -765,7 +1005,8 @@ class TiddlerStore:
     # =========================================================================
 
     def add_to_offline_queue(
-        self, title: str, operation: str, tiddler_data: Optional[str] = None
+        self, title: str, operation: str, tiddler_data: Optional[str] = None,
+        bag_id: str = ''
     ):
         """Add a tiddler operation to the offline queue.
 
@@ -773,38 +1014,38 @@ class TiddlerStore:
             title: Tiddler title
             operation: 'put' or 'delete'
             tiddler_data: Tiddler JSON data (for 'put' operations)
+            bag_id: Bag UUID identifying the S3 bag path to push to
         """
         now = datetime.utcnow().isoformat() + 'Z'
 
         with self.db_lock:
             cursor = self.db_conn.cursor()
-            # Use REPLACE to update existing entry for same title/operation
             cursor.execute(
                 """
-                INSERT INTO offline_queue (title, operation, tiddler_data, queued_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(title, operation) DO UPDATE SET
+                INSERT INTO offline_queue (bag_id, title, operation, tiddler_data, queued_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(bag_id, title, operation) DO UPDATE SET
                     tiddler_data = ?,
                     queued_at = ?,
                     retry_count = 0,
                     last_error = NULL
                 """,
-                (title, operation, tiddler_data, now, tiddler_data, now)
+                (bag_id, title, operation, tiddler_data, now, tiddler_data, now)
             )
             self.db_conn.commit()
-            print(f"[TiddlerStore] Queued offline operation: {operation} {title}")
+            print(f"[TiddlerStore] Queued offline operation: {operation} {title} (bag={bag_id[:8] if bag_id else 'none'})")
 
     def get_offline_queue(self) -> list[dict]:
         """Get all pending offline operations in order.
 
         Returns:
-            list of dicts with operation details
+            list of dicts with operation details including bag_id
         """
         with self.db_lock:
             cursor = self.db_conn.cursor()
             cursor.execute(
                 """
-                SELECT id, title, operation, tiddler_data, queued_at,
+                SELECT id, bag_id, title, operation, tiddler_data, queued_at,
                        retry_count, last_error
                 FROM offline_queue
                 ORDER BY queued_at ASC
@@ -815,12 +1056,13 @@ class TiddlerStore:
             return [
                 {
                     "id": row[0],
-                    "title": row[1],
-                    "operation": row[2],
-                    "tiddler_data": row[3],
-                    "queued_at": row[4],
-                    "retry_count": row[5],
-                    "last_error": row[6]
+                    "bag_id": row[1],
+                    "title": row[2],
+                    "operation": row[3],
+                    "tiddler_data": row[4],
+                    "queued_at": row[5],
+                    "retry_count": row[6],
+                    "last_error": row[7]
                 }
                 for row in rows
             ]
@@ -870,16 +1112,17 @@ class TiddlerStore:
     # Utility Methods
     # =========================================================================
 
-    def get_cached_remote_etag(self, title: str) -> Optional[str]:
+    def get_cached_remote_etag(self, title: str, bag_id: str = '') -> Optional[str]:
         """Get the cached remote ETag for a tiddler.
 
         Args:
             title: Tiddler title
+            bag_id: Bag UUID (empty string for legacy/non-bag context)
 
         Returns:
             The cached remote ETag, or None if not cached
         """
-        cache = self.get_etag_cache(title)
+        cache = self.get_etag_cache(title, bag_id=bag_id)
         return cache["remote_etag"] if cache else None
 
     def close(self):

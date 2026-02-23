@@ -500,6 +500,222 @@ class S3SyncManager:
             self._handle_client_error(e, f"delete wiki {wiki_id}")
 
     # =========================================================================
+    # Bag-Scoped Tiddler Operations (for bags & recipes)
+    # =========================================================================
+
+    def _get_bag_tiddler_key(self, bag_id: str, title_hash: str) -> str:
+        """Get S3 key for a tiddler in a bag.
+
+        S3 layout: bags/{bag_id}/tiddlers/{title_hash}.json
+
+        Args:
+            bag_id: Bag identifier
+            title_hash: SHA256 hash of tiddler title
+
+        Returns:
+            S3 object key
+        """
+        return f"bags/{bag_id}/tiddlers/{title_hash}.json"
+
+    def upload_bag_tiddler(self, bag_id: str, title: str, tiddler_json: str) -> str:
+        """Upload a tiddler to a bag on S3.
+
+        Args:
+            bag_id: Bag identifier
+            title: Tiddler title
+            tiddler_json: Tiddler data as JSON string
+
+        Returns:
+            ETag of the uploaded object
+        """
+        title_hash = self.title_to_hash(title)
+        s3_key = self._get_bag_tiddler_key(bag_id, title_hash)
+
+        try:
+            tiddler_data = json.loads(tiddler_json)
+            modified = tiddler_data.get("modified", "")
+        except json.JSONDecodeError:
+            modified = ""
+
+        try:
+            response = self._client.put_object(
+                Bucket=self.bucket,
+                Key=s3_key,
+                Body=tiddler_json.encode("utf-8"),
+                ContentType="application/json",
+                Metadata={
+                    "title": title[:256],
+                    "modified": modified,
+                    "title-hash": title_hash,
+                    "bag-id": bag_id,
+                },
+            )
+
+            etag = response.get("ETag", "").strip('"')
+            return etag
+
+        except EndpointConnectionError:
+            raise NetworkError("Unable to connect to S3. Check your network connection.")
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            self._handle_client_error(e, f"upload bag tiddler '{title}' to bag {bag_id[:8]}")
+
+    def download_bag_tiddler(self, bag_id: str, title_hash: str) -> Optional[dict]:
+        """Download a tiddler from a bag on S3.
+
+        Args:
+            bag_id: Bag identifier
+            title_hash: SHA256 hash of tiddler title
+
+        Returns:
+            dict with tiddler_data, tiddler_json, and etag, or None if not found
+        """
+        s3_key = self._get_bag_tiddler_key(bag_id, title_hash)
+
+        try:
+            response = self._client.get_object(Bucket=self.bucket, Key=s3_key)
+
+            body = response["Body"].read().decode("utf-8")
+            etag = response.get("ETag", "").strip('"')
+
+            return {
+                "tiddler_data": json.loads(body),
+                "tiddler_json": body,
+                "etag": etag,
+            }
+
+        except EndpointConnectionError:
+            raise NetworkError("Unable to connect to S3. Check your network connection.")
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "NoSuchKey":
+                return None
+            self._handle_client_error(e, f"download bag tiddler {title_hash} from bag {bag_id[:8]}")
+
+    def delete_bag_tiddler(self, bag_id: str, title_hash: str) -> bool:
+        """Delete a tiddler from a bag on S3.
+
+        Args:
+            bag_id: Bag identifier
+            title_hash: SHA256 hash of tiddler title
+
+        Returns:
+            True if deleted successfully
+        """
+        s3_key = self._get_bag_tiddler_key(bag_id, title_hash)
+
+        try:
+            self._client.delete_object(Bucket=self.bucket, Key=s3_key)
+            return True
+
+        except EndpointConnectionError:
+            raise NetworkError("Unable to connect to S3. Check your network connection.")
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            self._handle_client_error(e, f"delete bag tiddler {title_hash} from bag {bag_id[:8]}")
+
+    def list_bag_objects_with_etags(self, bag_id: str) -> dict:
+        """List all tiddlers in a bag with their ETags.
+
+        Args:
+            bag_id: Bag identifier
+
+        Returns:
+            dict mapping title_hash to etag: {title_hash: etag, ...}
+        """
+        prefix = f"bags/{bag_id}/tiddlers/"
+        result = {}
+
+        try:
+            paginator = self._client.get_paginator("list_objects_v2")
+            pages = paginator.paginate(Bucket=self.bucket, Prefix=prefix)
+
+            for page in pages:
+                for obj in page.get("Contents", []):
+                    key = obj["Key"]
+                    etag = obj["ETag"].strip('"')
+
+                    if key.endswith(".json"):
+                        title_hash = key.split("/")[-1].replace(".json", "")
+                        result[title_hash] = etag
+
+            return result
+
+        except EndpointConnectionError:
+            raise NetworkError("Unable to connect to S3. Check your network connection.")
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            self._handle_client_error(e, f"list bag tiddlers for bag {bag_id[:8]}")
+
+    def get_bag_object_etag(self, bag_id: str, title_hash: str) -> Optional[str]:
+        """Get ETag of a specific tiddler in a bag without downloading content.
+
+        Args:
+            bag_id: Bag identifier
+            title_hash: SHA256 hash of tiddler title
+
+        Returns:
+            ETag string, or None if object doesn't exist
+        """
+        s3_key = self._get_bag_tiddler_key(bag_id, title_hash)
+
+        try:
+            response = self._client.head_object(Bucket=self.bucket, Key=s3_key)
+            return response.get("ETag", "").strip('"')
+
+        except EndpointConnectionError:
+            raise NetworkError("Unable to connect to S3. Check your network connection.")
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "404":
+                return None
+            self._handle_client_error(e, f"get etag for bag tiddler {title_hash}")
+
+    def has_bag_delete_marker(self, bag_id: str, title_hash: str) -> bool:
+        """Check if the latest version of a bag tiddler is a delete marker.
+
+        Args:
+            bag_id: Bag identifier
+            title_hash: SHA256 hash of tiddler title
+
+        Returns:
+            True if the latest version is a delete marker
+        """
+        s3_key = self._get_bag_tiddler_key(bag_id, title_hash)
+
+        try:
+            response = self._client.list_object_versions(
+                Bucket=self.bucket,
+                Prefix=s3_key,
+                MaxKeys=1
+            )
+
+            for marker in response.get("DeleteMarkers", []):
+                if marker["Key"] == s3_key and marker.get("IsLatest", False):
+                    return True
+
+            for version in response.get("Versions", []):
+                if version["Key"] == s3_key and version.get("IsLatest", False):
+                    return False
+
+            return False
+
+        except EndpointConnectionError:
+            raise NetworkError("Unable to connect to S3. Check your network connection.")
+        except NoCredentialsError:
+            raise AuthenticationError("No AWS credentials provided")
+        except ClientError as e:
+            error_code = e.response.get("Error", {}).get("Code")
+            if error_code == "NoSuchKey":
+                return False
+            self._handle_client_error(e, f"check bag delete marker for {title_hash}")
+
+    # =========================================================================
     # Wiki HTML File Operations
     # =========================================================================
 

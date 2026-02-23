@@ -9,6 +9,7 @@ from typing import Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from api.s3_sync_manager import S3SyncManager
+    from api.bag_recipe_manager import BagRecipeManager
 
 
 class WikiManager:
@@ -49,13 +50,30 @@ class WikiManager:
         return Path(self._base_template_str)
 
     def _initialize_metadata(self):
-        """Initialize metadata file if it doesn't exist."""
+        """Initialize metadata file if it doesn't exist.
+
+        Ensures bags and recipes sections are present for BagRecipeManager.
+        """
         if not self._get_metadata_file().exists():
             initial_data = {
                 "wikis": [],
+                "bags": [],
+                "recipes": [],
                 "settings": {"last_wiki_id": 0, "default_wiki": None},
             }
             self._save_metadata(initial_data)
+        else:
+            # Ensure bags/recipes sections exist in existing metadata
+            data = self._load_metadata()
+            changed = False
+            if "bags" not in data:
+                data["bags"] = []
+                changed = True
+            if "recipes" not in data:
+                data["recipes"] = []
+                changed = True
+            if changed:
+                self._save_metadata(data)
 
     def _load_metadata(self):
         """Load wiki metadata from JSON file.
@@ -94,22 +112,50 @@ class WikiManager:
         with open(str(base_template), "r", encoding="utf-8") as f:
             return f.read()
 
-    def create_wiki(self, name: str, description: str = "") -> dict:
+    def create_wiki(
+        self,
+        name: str,
+        description: str = "",
+        recipe_id: str = None,
+        bag_recipe_manager: "BagRecipeManager" = None,
+    ) -> dict:
         """Create a new wiki (metadata only — no HTML file).
+
+        If recipe_id is not provided and bag_recipe_manager is available,
+        a default bag and single-bag recipe are auto-created for the wiki.
 
         Args:
             name: Name for the new wiki
             description: Optional description for the wiki
+            recipe_id: Optional recipe ID to associate with the wiki
+            bag_recipe_manager: Optional BagRecipeManager for auto-creating default bag+recipe
 
         Returns:
             dict: Wiki metadata dictionary
         """
         wiki_id = str(uuid.uuid4())
 
+        # Auto-create default bag + recipe if not provided
+        if recipe_id is None and bag_recipe_manager is not None:
+            bag = bag_recipe_manager.create_bag(
+                name=f"{name.strip()} Content",
+                description=f"Default content bag for {name.strip()}",
+            )
+            recipe = bag_recipe_manager.create_recipe(
+                name=f"{name.strip()} Recipe",
+                description=f"Default recipe for {name.strip()}",
+                bag_entries=[{"bag_id": bag["id"], "priority": 0}],
+            )
+            recipe_id = recipe["id"]
+            print(
+                f"[WikiManager] Auto-created bag '{bag['id']}' and recipe '{recipe_id}' for wiki '{name}'"
+            )
+
         wiki_data = {
             "id": wiki_id,
             "name": name.strip(),
             "description": description.strip(),
+            "recipe_id": recipe_id,
             "created_at": datetime.utcnow().isoformat() + "Z",
             "last_opened": None,
         }
@@ -251,6 +297,24 @@ class WikiManager:
                 self._save_metadata(metadata)
                 return wiki
 
+        raise ValueError(f"Wiki not found: {wiki_id}")
+
+    def get_wiki_recipe_id(self, wiki_id: str) -> Optional[str]:
+        """Get the recipe ID associated with a wiki.
+
+        Args:
+            wiki_id: UUID of the wiki
+
+        Returns:
+            str: Recipe ID, or None if not set
+
+        Raises:
+            ValueError: If wiki not found
+        """
+        metadata = self._load_metadata()
+        for wiki in metadata["wikis"]:
+            if wiki["id"] == wiki_id:
+                return wiki.get("recipe_id")
         raise ValueError(f"Wiki not found: {wiki_id}")
 
     # =========================================================================

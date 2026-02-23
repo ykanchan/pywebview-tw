@@ -70,3 +70,4 @@ src/api/__pycache__/
 src/app/
 
 testwiki/
+ARCHITECTURE_REVIEW.md
