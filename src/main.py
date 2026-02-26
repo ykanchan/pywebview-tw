@@ -1892,7 +1892,7 @@ def main():
         print("TiddlyWiki Manager started successfully!")
         print(f"Version: {__version__}")
 
-    webview.start(on_loaded, debug=False, ssl=True)
+    webview.start(on_loaded, gui='qt', debug=False, ssl=False)
 
 
 if __name__ == "__main__":
