@@ -6,7 +6,7 @@ const Footer = () => {
     <footer className="footer">
       <div className="footer-content">
         <p className="footer-text">
-          TiddlyWiki Manager v2.0.0
+          TiddlyWiki Manager v3.0.0
         </p>
         <p className="footer-links">
           <a href="https://tiddlywiki.com" target="_blank" rel="noopener noreferrer">

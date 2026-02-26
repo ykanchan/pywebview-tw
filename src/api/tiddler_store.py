@@ -1,893 +1,928 @@
-"""Tiddler storage module for managing TiddlyWiki tiddlers in SQLite."""
+"""
+Tiddler Store for Bags & Recipes
+
+Disposable SQLite cache layer. Stores tiddlers keyed by (bag_id, title).
+Provides recipe-based resolution (Python dict merge by priority) and
+write routing logic.
+
+This is a LOCAL CACHE. S3 is the source of truth. Delete the SQLite file
+at any time and it will be rebuilt from S3.
+"""
 
 import hashlib
-import sqlite3
-import threading
 import json
-from pathlib import Path
+import sqlite3
 from datetime import datetime
+from pathlib import Path
+from threading import RLock
 from typing import Callable, Optional
 
 
 class TiddlerStore:
-    """Manages tiddler storage in SQLite database for a specific wiki."""
+    """Bag-aware SQLite cache for tiddlers with recipe resolution."""
 
-    def __init__(self, wiki_id: str, wiki_dir: Path):
-        """Initialize TiddlerStore for a specific wiki.
-
-        Args:
-            wiki_id: UUID of the wiki
-            wiki_dir: Directory where the wiki files are stored
-        """
-        self.wiki_id = wiki_id
+    def __init__(self, recipe_id: str, wiki_dir: Path):
+        self.recipe_id = recipe_id
         self.wiki_dir = Path(wiki_dir)
+        self.wiki_dir.mkdir(parents=True, exist_ok=True)
 
-        # Path to the persistent SQLite database file (stored alongside wiki HTML)
-        self.db_path = self.wiki_dir / f"{wiki_id}_tiddlers.db"
-
-        # Initialize file-based SQLite database
-        self.db_conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        # Use RLock (reentrant lock) to allow the same thread to acquire it multiple times
-        self.db_lock = threading.RLock()
-
-        # Sync callbacks for S3 integration
-        self._sync_callbacks: list[tuple[Callable, list[str]]] = []
+        self._db_path = self.wiki_dir / f"{recipe_id}_tiddlers.db"
+        self._lock = RLock()
+        self._sync_callbacks = []
+        self._recipe_bags = []  # Populated by set_recipe()
 
         self._init_database()
 
-        print(f"[TiddlerStore] Using persistent DB at: {self.db_path}")
-
-    def _iso_to_tiddlywiki_timestamp(self, iso_timestamp: str) -> str:
-        """Convert ISO timestamp to TiddlyWiki timestamp format.
-
-        Args:
-            iso_timestamp: ISO format timestamp (e.g., '2026-01-06T22:54:28.206Z')
-
-        Returns:
-            str: TiddlyWiki format timestamp (e.g., '20260106225428206')
-        """
-        try:
-            # Parse ISO timestamp
-            dt = datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00"))
-
-            # Format as TiddlyWiki timestamp: YYYYMMDDHHMMSSmmm
-            tw_timestamp = dt.strftime("%Y%m%d%H%M%S") + f"{dt.microsecond // 1000:03d}"
-
-            return tw_timestamp
-        except Exception as e:
-            print(f"[TiddlerStore] Error converting timestamp '{iso_timestamp}': {e}")
-            # Return original timestamp as fallback
-            return iso_timestamp
-
     def _init_database(self):
-        """Initialize the SQLite database with 2-column JSON1 schema."""
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
+        """Create all tables and indexes."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
 
-            # Create tiddlers table with JSON type for tiddler data
-            cursor.execute(
-                """
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS tiddlers (
-                    title TEXT PRIMARY KEY,
-                    tiddler_data JSON NOT NULL
+                    bag_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    tiddler_data JSON NOT NULL,
+                    PRIMARY KEY (bag_id, title)
                 )
-            """
-            )
+            """)
 
-            # Create an index on the modified field extracted from JSON for efficient sync queries
-            # This allows fast queries like: WHERE json_extract(tiddler_data, '$.modified') > ?
-            cursor.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_tiddler_modified
-                ON tiddlers(json_extract(tiddler_data, '$.modified'))
-                """
-            )
-
-            # Create metadata table to track HTML save timestamps
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS wiki_metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS recipe_cache (
+                    bag_id TEXT NOT NULL PRIMARY KEY,
+                    priority INTEGER NOT NULL,
+                    access TEXT NOT NULL DEFAULT 'private'
                 )
-                """
-            )
+            """)
 
-            # S3 sync tables
-
-            # Track S3 object ETags for efficient change detection
-            cursor.execute(
-                """
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS s3_etag_cache (
-                    title_hash TEXT PRIMARY KEY,
+                    bag_id TEXT NOT NULL,
+                    title_hash TEXT NOT NULL,
                     title TEXT NOT NULL,
                     local_etag TEXT,
                     remote_etag TEXT,
                     last_sync_time TEXT,
-                    sync_status TEXT DEFAULT 'synced'
+                    sync_status TEXT DEFAULT 'synced',
+                    PRIMARY KEY (bag_id, title_hash)
                 )
-                """
-            )
+            """)
 
-            cursor.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_s3_etag_sync_status
-                ON s3_etag_cache(sync_status)
-                """
-            )
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_etag_sync_status
+                ON s3_etag_cache(bag_id, sync_status)
+            """)
 
-            # Queue for offline changes to sync when back online
-            cursor.execute(
-                """
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS offline_queue (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bag_id TEXT NOT NULL,
                     title TEXT NOT NULL,
                     operation TEXT NOT NULL,
                     tiddler_data JSON,
                     queued_at TEXT NOT NULL,
                     retry_count INTEGER DEFAULT 0,
                     last_error TEXT,
-                    UNIQUE(title, operation)
+                    UNIQUE(bag_id, title, operation)
                 )
-                """
-            )
+            """)
 
-            cursor.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_offline_queue_queued_at
-                ON offline_queue(queued_at)
-                """
-            )
-
-            # Store conflicting versions for resolution
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS conflicts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL UNIQUE,
-                    local_version JSON NOT NULL,
-                    remote_version JSON NOT NULL,
-                    local_modified TEXT,
-                    remote_modified TEXT,
-                    detected_at TEXT NOT NULL,
-                    resolved INTEGER DEFAULT 0,
-                    resolution TEXT
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS wiki_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
                 )
-                """
-            )
+            """)
 
-            # Cache for baked wiki HTML (singleton row via CHECK constraint)
-            cursor.execute(
-                """
+            cursor.execute("""
                 CREATE TABLE IF NOT EXISTS wiki_html_cache (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
-                    html TEXT NOT NULL,
-                    plugin_hash TEXT NOT NULL,
-                    generated_at TEXT NOT NULL
+                    html TEXT,
+                    plugin_hash TEXT,
+                    generated_at TEXT
                 )
-                """
-            )
+            """)
 
-            self.db_conn.commit()
-            print(f"[TiddlerStore] Initialized SQLite DB for wiki {self.wiki_id}")
+            conn.commit()
+            conn.close()
 
-    def record_html_save(self):
-        """Record the timestamp when the HTML file was saved.
+    # =========================================================================
+    # Recipe Management
+    # =========================================================================
 
-        This timestamp is used on first sync to determine which tiddlers
-        were modified after the HTML save (avoiding redundant loads).
+    def set_recipe(self, bags: list[dict]):
+        """Set the recipe for this store.
+
+        Args:
+            bags: List of dicts with keys: bag_id, priority, access
+                  Ordered by priority (lowest first, highest last).
         """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
+        self._recipe_bags = sorted(bags, key=lambda b: b["priority"])
 
-            # Get current time in TiddlyWiki format
-            now = datetime.utcnow()
-            tw_timestamp = (
-                now.strftime("%Y%m%d%H%M%S") + f"{now.microsecond // 1000:03d}"
-            )
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM recipe_cache")
+            for bag in bags:
+                cursor.execute(
+                    "INSERT INTO recipe_cache (bag_id, priority, access) VALUES (?, ?, ?)",
+                    (bag["bag_id"], bag["priority"], bag["access"]),
+                )
+            conn.commit()
+            conn.close()
 
-            cursor.execute(
-                """
-                REPLACE INTO wiki_metadata (key, value)
-                VALUES ('last_html_save', ?)
-                """,
-                (tw_timestamp,),
-            )
-            self.db_conn.commit()
-            print(f"[TiddlerStore] Recorded HTML save at: {tw_timestamp}")
+    def get_recipe(self) -> list[dict]:
+        """Get the recipe bag list ordered by priority."""
+        if self._recipe_bags:
+            return self._recipe_bags
 
-    def get_last_html_save(self) -> str:
-        """Get the timestamp of the last HTML save.
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute("SELECT bag_id, priority, access FROM recipe_cache ORDER BY priority")
+            rows = cursor.fetchall()
+            conn.close()
 
-        Returns:
-            str: TiddlyWiki format timestamp, or None if never saved
-        """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                "SELECT value FROM wiki_metadata WHERE key = 'last_html_save'"
-            )
-            row = cursor.fetchone()
-            return row[0] if row else None
+        self._recipe_bags = [
+            {"bag_id": r[0], "priority": r[1], "access": r[2]} for r in rows
+        ]
+        return self._recipe_bags
 
-    def get_tiddler(self, title: str) -> str:
-        """Get a tiddler from the database.
+    def _get_private_bag_id(self) -> Optional[str]:
+        """Get the private bag ID (highest priority private bag)."""
+        for bag in reversed(self.get_recipe()):
+            if bag["access"] == "private":
+                return bag["bag_id"]
+        return None
+
+    # =========================================================================
+    # Tiddler Operations (bag-aware)
+    # =========================================================================
+
+    def get_tiddler(self, title: str, bag_id: str = None) -> Optional[str]:
+        """Get a tiddler as JSON string.
 
         Args:
             title: Tiddler title
+            bag_id: Specific bag to read from. If None, returns resolved tiddler.
 
         Returns:
-            str: Tiddler data as JSON string, or None if not found
+            Tiddler JSON string, or None if not found
         """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
+        if bag_id:
+            return self._get_tiddler_from_bag(title, bag_id)
+        return self.get_resolved_tiddler(title)
+
+    def _get_tiddler_from_bag(self, title: str, bag_id: str) -> Optional[str]:
+        """Get a tiddler from a specific bag."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
             cursor.execute(
-                "SELECT tiddler_data FROM tiddlers WHERE title = ?",
-                (title,),
+                "SELECT tiddler_data FROM tiddlers WHERE bag_id = ? AND title = ?",
+                (bag_id, title),
             )
             row = cursor.fetchone()
+            conn.close()
+        return row[0] if row else None
 
-            if row:
-                # Return the JSON string directly - no need to parse
-                return row[0]
-            return None
-
-    def put_tiddler(self, title: str, tiddler_json: str, source: str = 'tiddlywiki') -> dict:
-        """Create or update a tiddler in the database.
+    def put_tiddler(
+        self, title: str, tiddler_json: str, source: str = "tiddlywiki", bag_id: str = None
+    ) -> dict:
+        """Store a tiddler in a specific bag.
 
         Args:
             title: Tiddler title
-            tiddler_json: Tiddler data as JSON string (from TiddlyWiki's getTiddlerAsJson)
-            source: Where this change originated ('tiddlywiki', 's3', 'initial')
-                   Used to prevent sync loops - only 'tiddlywiki' changes trigger S3 sync
+            tiddler_json: Tiddler data as JSON string
+            source: Origin of change ('tiddlywiki', 's3', 'initial', 'conflict')
+            bag_id: Target bag. If None, uses recipe_id (single-bag fallback).
 
         Returns:
-            dict: Success status
+            dict with success status
         """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
+        if bag_id is None:
+            bag_id = self.recipe_id
 
-            # SQLite's json() function validates and stores the JSON
-            # No need to parse and re-serialize - pass string directly
-            cursor.execute(
-                """
-                REPLACE INTO tiddlers (title, tiddler_data)
-                VALUES (?, json(?))
-                """,
-                (title, tiddler_json),
-            )
-            self.db_conn.commit()
-
-            print(f"[TiddlerStore] Saved tiddler: {title} (source: {source})")
-
-        # Auto-invalidate HTML cache when a plugin/theme/rawmarkup tiddler is saved
+        # Validate JSON
         try:
             parsed = json.loads(tiddler_json)
-            is_plugin_tiddler = (
-                parsed.get("plugin-type")
-                or "$:/tags/RawMarkup" in (parsed.get("tags") or "")
-                or title.startswith("$:/themes/")
+        except json.JSONDecodeError as e:
+            return {"success": False, "error": f"Invalid JSON: {e}"}
+
+        # Check if this is a plugin tiddler (for HTML cache invalidation)
+        is_plugin_tiddler = (
+            parsed.get("plugin-type")
+            or "$:/tags/RawMarkup" in (parsed.get("tags") or "")
+            or title.startswith("$:/themes/")
+        )
+        if is_plugin_tiddler:
+            print(f"[TiddlerStore] Plugin tiddler modified, clearing HTML cache: {title}")
+            self.clear_html_cache()
+
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                "REPLACE INTO tiddlers (bag_id, title, tiddler_data) VALUES (?, ?, json(?))",
+                (bag_id, title, tiddler_json),
             )
-            if is_plugin_tiddler:
-                print(f"[TiddlerStore] Plugin tiddler modified, clearing HTML cache: {title}")
-                self.clear_html_cache()
-        except (json.JSONDecodeError, Exception):
-            pass
+            conn.commit()
+            conn.close()
 
         # Trigger sync callbacks only for tiddlywiki-originated changes
-        # This prevents sync loops (S3->SQLite->S3)
-        if source == 'tiddlywiki':
-            self._trigger_sync_callbacks('put', title, tiddler_json)
+        if source == "tiddlywiki":
+            self._trigger_sync_callbacks("put", title, tiddler_json)
 
         return {"success": True}
 
-    def delete_tiddler(self, title: str, source: str = 'tiddlywiki') -> bool:
-        """Delete a tiddler from the database.
+    def delete_tiddler(
+        self, title: str, source: str = "tiddlywiki", bag_id: str = None
+    ) -> bool:
+        """Delete a tiddler from a specific bag.
 
         Args:
             title: Tiddler title
-            source: Where this change originated ('tiddlywiki', 's3', 'initial')
-                   Used to prevent sync loops - only 'tiddlywiki' changes trigger S3 sync
+            source: Origin of change
+            bag_id: Bag to delete from. If None, uses recipe_id.
 
         Returns:
-            bool: True if tiddler was deleted, False if it didn't exist
+            True if deleted, False if not found
         """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute("DELETE FROM tiddlers WHERE title = ?", (title,))
-            self.db_conn.commit()
+        if bag_id is None:
+            bag_id = self.recipe_id
 
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                "DELETE FROM tiddlers WHERE bag_id = ? AND title = ?",
+                (bag_id, title),
+            )
             deleted = cursor.rowcount > 0
-            if deleted:
-                print(f"[TiddlerStore] Deleted tiddler: {title} (source: {source})")
+            conn.commit()
+            conn.close()
 
-        # Auto-invalidate HTML cache when a plugin/theme tiddler is deleted
         if deleted and (
-            title.startswith("$:/plugins/")
-            or title.startswith("$:/themes/")
+            title.startswith("$:/plugins/") or title.startswith("$:/themes/")
         ):
             print(f"[TiddlerStore] Plugin/theme tiddler deleted, clearing HTML cache: {title}")
             self.clear_html_cache()
 
-        # Trigger sync callbacks only for tiddlywiki-originated changes
-        if deleted and source == 'tiddlywiki':
-            self._trigger_sync_callbacks('delete', title)
+        if deleted and source == "tiddlywiki":
+            self._trigger_sync_callbacks("delete", title)
 
         return deleted
+
+    def get_bag_tiddlers(self, bag_id: str) -> list[dict]:
+        """Get all tiddlers in a specific bag."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT title, tiddler_data FROM tiddlers WHERE bag_id = ?",
+                (bag_id,),
+            )
+            rows = cursor.fetchall()
+            conn.close()
+
+        result = []
+        for title, tiddler_data in rows:
+            try:
+                result.append(json.loads(tiddler_data))
+            except json.JSONDecodeError:
+                print(f"[TiddlerStore] Warning: invalid JSON for tiddler '{title}' in bag '{bag_id}'")
+        return result
+
+    # =========================================================================
+    # Resolution (Python dict merge by priority)
+    # =========================================================================
+
+    def get_resolved_tiddler_set(self) -> list[dict]:
+        """Get all tiddlers resolved by recipe priority.
+
+        Iterates bags from lowest to highest priority. Higher priority
+        bags overwrite lower priority on title collision.
+
+        Returns:
+            List of parsed tiddler dicts (the winning version for each title)
+        """
+        recipe = self.get_recipe()
+        if not recipe:
+            # No recipe set — return all tiddlers from default bag
+            return self.get_bag_tiddlers(self.recipe_id)
+
+        resolved = {}
+        for bag in recipe:
+            tiddlers = self.get_bag_tiddlers(bag["bag_id"])
+            for tiddler in tiddlers:
+                title = tiddler.get("title", "")
+                if title:
+                    resolved[title] = tiddler
+
+        return list(resolved.values())
+
+    def get_resolved_tiddler(self, title: str) -> Optional[str]:
+        """Get the winning tiddler for a title by recipe priority.
+
+        Returns:
+            Tiddler JSON string from the highest-priority bag, or None
+        """
+        recipe = self.get_recipe()
+        if not recipe:
+            return self._get_tiddler_from_bag(title, self.recipe_id)
+
+        # Check bags from highest to lowest priority
+        for bag in reversed(recipe):
+            result = self._get_tiddler_from_bag(title, bag["bag_id"])
+            if result is not None:
+                return result
+        return None
+
+    def get_all_tiddlers_as_list(self) -> list[dict]:
+        """Get resolved tiddler set (used by baking and tiddler injection)."""
+        return self.get_resolved_tiddler_set()
+
+    # =========================================================================
+    # Write Routing
+    # =========================================================================
+
+    def get_writable_bag_for_tiddler(self, title: str) -> Optional[str]:
+        """Determine which bag a write should go to.
+
+        - If tiddler exists in a 'shared' bag → return that shared bag
+        - If tiddler exists in a 'template' bag → return the private bag (override)
+        - If tiddler is new → return highest-priority private or shared bag
+        - No writable bag → return None (read-only recipe)
+        """
+        recipe = self.get_recipe()
+        if not recipe:
+            return self.recipe_id
+
+        # Check which bag currently provides this tiddler
+        source_bag = self.get_tiddler_bag(title)
+
+        if source_bag:
+            source_access = None
+            for bag in recipe:
+                if bag["bag_id"] == source_bag:
+                    source_access = bag["access"]
+                    break
+
+            if source_access == "shared":
+                return source_bag
+            elif source_access == "template":
+                # Override goes to the private bag
+                return self._get_private_bag_id()
+            elif source_access == "private":
+                return source_bag
+
+        # New tiddler — find highest-priority writable bag
+        for bag in reversed(recipe):
+            if bag["access"] in ("private", "shared"):
+                return bag["bag_id"]
+
+        return None  # Read-only recipe
+
+    def get_tiddler_bag(self, title: str) -> Optional[str]:
+        """Which bag currently provides a tiddler (highest priority wins)."""
+        recipe = self.get_recipe()
+        if not recipe:
+            result = self._get_tiddler_from_bag(title, self.recipe_id)
+            return self.recipe_id if result else None
+
+        for bag in reversed(recipe):
+            result = self._get_tiddler_from_bag(title, bag["bag_id"])
+            if result is not None:
+                return bag["bag_id"]
+        return None
+
+    def move_tiddler(self, title: str, from_bag_id: str, to_bag_id: str) -> dict:
+        """Atomically move a tiddler from one bag to another within SQLite.
+
+        Args:
+            title: Tiddler title
+            from_bag_id: Source bag
+            to_bag_id: Target bag
+
+        Returns:
+            dict with success status and tiddler_data if successful
+        """
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            try:
+                cursor.execute(
+                    "SELECT tiddler_data FROM tiddlers WHERE bag_id = ? AND title = ?",
+                    (from_bag_id, title),
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return {"success": False, "error": f"Tiddler '{title}' not found in source bag"}
+
+                tiddler_data = row[0]
+
+                cursor.execute(
+                    "REPLACE INTO tiddlers (bag_id, title, tiddler_data) VALUES (?, ?, json(?))",
+                    (to_bag_id, title, tiddler_data),
+                )
+                cursor.execute(
+                    "DELETE FROM tiddlers WHERE bag_id = ? AND title = ?",
+                    (from_bag_id, title),
+                )
+                conn.commit()
+                return {"success": True, "tiddler_data": tiddler_data}
+            except Exception as e:
+                conn.rollback()
+                return {"success": False, "error": str(e)}
+            finally:
+                conn.close()
+
+    def is_override(self, title: str) -> bool:
+        """Check if a tiddler in the private bag shadows a template tiddler."""
+        recipe = self.get_recipe()
+        if not recipe:
+            return False
+
+        private_bag = self._get_private_bag_id()
+        if not private_bag:
+            return False
+
+        # Check if it exists in the private bag
+        private_version = self._get_tiddler_from_bag(title, private_bag)
+        if not private_version:
+            return False
+
+        # Check if it also exists in any template bag
+        for bag in recipe:
+            if bag["access"] == "template" and bag["bag_id"] != private_bag:
+                template_version = self._get_tiddler_from_bag(title, bag["bag_id"])
+                if template_version is not None:
+                    return True
+
+        return False
+
+    # =========================================================================
+    # ETag Cache (bag-scoped)
+    # =========================================================================
+
+    def get_etag_cache(self, bag_id: str, title: str) -> Optional[dict]:
+        """Get cached ETag info for a tiddler in a bag."""
+        title_hash = self.title_to_hash(title)
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                """SELECT title_hash, title, local_etag, remote_etag,
+                          last_sync_time, sync_status
+                   FROM s3_etag_cache WHERE bag_id = ? AND title_hash = ?""",
+                (bag_id, title_hash),
+            )
+            row = cursor.fetchone()
+            conn.close()
+
+        if not row:
+            return None
+
+        return {
+            "title_hash": row[0],
+            "title": row[1],
+            "local_etag": row[2],
+            "remote_etag": row[3],
+            "last_sync_time": row[4],
+            "sync_status": row[5],
+        }
+
+    def update_etag_cache(
+        self,
+        bag_id: str,
+        title: str,
+        local_etag: str = None,
+        remote_etag: str = None,
+        sync_status: str = "synced",
+    ):
+        """Insert or update ETag cache for a tiddler in a bag."""
+        title_hash = self.title_to_hash(title)
+        now = datetime.utcnow().isoformat() + "Z"
+
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+
+            cursor.execute(
+                "SELECT local_etag, remote_etag FROM s3_etag_cache WHERE bag_id = ? AND title_hash = ?",
+                (bag_id, title_hash),
+            )
+            existing = cursor.fetchone()
+
+            if existing:
+                new_local = local_etag if local_etag is not None else existing[0]
+                new_remote = remote_etag if remote_etag is not None else existing[1]
+                cursor.execute(
+                    """UPDATE s3_etag_cache
+                       SET local_etag = ?, remote_etag = ?, last_sync_time = ?, sync_status = ?
+                       WHERE bag_id = ? AND title_hash = ?""",
+                    (new_local, new_remote, now, sync_status, bag_id, title_hash),
+                )
+            else:
+                cursor.execute(
+                    """INSERT INTO s3_etag_cache
+                       (bag_id, title_hash, title, local_etag, remote_etag, last_sync_time, sync_status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (bag_id, title_hash, title, local_etag, remote_etag, now, sync_status),
+                )
+
+            conn.commit()
+            conn.close()
+
+    def get_all_etag_cache(self, bag_id: str) -> dict:
+        """Get all ETag cache entries for a bag.
+
+        Returns:
+            dict mapping title_hash to cache info
+        """
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                """SELECT title_hash, title, local_etag, remote_etag,
+                          last_sync_time, sync_status
+                   FROM s3_etag_cache WHERE bag_id = ?""",
+                (bag_id,),
+            )
+            rows = cursor.fetchall()
+            conn.close()
+
+        return {
+            row[0]: {
+                "title_hash": row[0],
+                "title": row[1],
+                "local_etag": row[2],
+                "remote_etag": row[3],
+                "last_sync_time": row[4],
+                "sync_status": row[5],
+            }
+            for row in rows
+        }
+
+    def delete_etag_cache(self, bag_id: str, title: str):
+        """Remove ETag cache entry for a tiddler in a bag."""
+        title_hash = self.title_to_hash(title)
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                "DELETE FROM s3_etag_cache WHERE bag_id = ? AND title_hash = ?",
+                (bag_id, title_hash),
+            )
+            conn.commit()
+            conn.close()
+
+    def get_cached_remote_etag(self, bag_id: str, title: str) -> Optional[str]:
+        """Shorthand to get just the remote_etag value."""
+        cache = self.get_etag_cache(bag_id, title)
+        return cache["remote_etag"] if cache else None
+
+    # =========================================================================
+    # Offline Queue (bag-scoped)
+    # =========================================================================
+
+    def add_to_offline_queue(
+        self, bag_id: str, title: str, operation: str, tiddler_data: str = None
+    ):
+        """Add a tiddler change to the offline queue."""
+        now = datetime.utcnow().isoformat() + "Z"
+
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT INTO offline_queue (bag_id, title, operation, tiddler_data, queued_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(bag_id, title, operation) DO UPDATE SET
+                   tiddler_data = excluded.tiddler_data, queued_at = excluded.queued_at""",
+                (bag_id, title, operation, tiddler_data, now),
+            )
+            conn.commit()
+            conn.close()
+
+    def get_offline_queue(self) -> list[dict]:
+        """Get all pending offline queue items."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                """SELECT id, bag_id, title, operation, tiddler_data,
+                          queued_at, retry_count, last_error
+                   FROM offline_queue ORDER BY queued_at"""
+            )
+            rows = cursor.fetchall()
+            conn.close()
+
+        return [
+            {
+                "id": r[0],
+                "bag_id": r[1],
+                "title": r[2],
+                "operation": r[3],
+                "tiddler_data": r[4],
+                "queued_at": r[5],
+                "retry_count": r[6],
+                "last_error": r[7],
+            }
+            for r in rows
+        ]
+
+    def remove_from_offline_queue(self, queue_id: int):
+        """Remove a processed item from the offline queue."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM offline_queue WHERE id = ?", (queue_id,))
+            conn.commit()
+            conn.close()
+
+    def update_offline_queue_error(self, queue_id: int, error: str):
+        """Update retry count and error for a failed queue item."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                """UPDATE offline_queue
+                   SET retry_count = retry_count + 1, last_error = ?
+                   WHERE id = ?""",
+                (error, queue_id),
+            )
+            conn.commit()
+            conn.close()
+
+    def get_offline_queue_count(self) -> int:
+        """Count pending offline queue items."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM offline_queue")
+            count = cursor.fetchone()[0]
+            conn.close()
+        return count
+
+    # =========================================================================
+    # HTML Cache
+    # =========================================================================
+
+    def compute_plugin_hash(self) -> str:
+        """Compute hash of all plugin/theme/rawmarkup tiddlers from resolved set.
+
+        Used as cache key for baked HTML.
+        """
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+
+            # Get plugin tiddlers from all bags in recipe
+            recipe = self.get_recipe()
+            bag_ids = [b["bag_id"] for b in recipe] if recipe else [self.recipe_id]
+
+            plugins = []
+            for bag_id in bag_ids:
+                cursor.execute(
+                    """SELECT title,
+                              json_extract(tiddler_data, '$.version') as version
+                       FROM tiddlers
+                       WHERE bag_id = ?
+                         AND (json_extract(tiddler_data, '$."plugin-type"') IS NOT NULL
+                              OR json_extract(tiddler_data, '$.tags') LIKE '%$:/tags/RawMarkup%'
+                              OR title LIKE '$:/themes/%')
+                       ORDER BY title""",
+                    (bag_id,),
+                )
+                plugins.extend(cursor.fetchall())
+
+            conn.close()
+
+        # Deduplicate by title (last occurrence wins — higher priority bags come later)
+        plugin_map = {}
+        for title, version in plugins:
+            plugin_map[title] = version or ""
+
+        # Build deterministic hash
+        hash_input = "|".join(
+            f"{t}:{v}" for t, v in sorted(plugin_map.items())
+        )
+        return hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
+
+    def get_cached_html(self, plugin_hash: str) -> Optional[str]:
+        """Get cached baked HTML if plugin hash matches."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT html FROM wiki_html_cache WHERE id = 1 AND plugin_hash = ?",
+                (plugin_hash,),
+            )
+            row = cursor.fetchone()
+            conn.close()
+        return row[0] if row else None
+
+    def update_html_cache(self, html: str, plugin_hash: str):
+        """Store baked HTML with plugin hash."""
+        now = datetime.utcnow().isoformat() + "Z"
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT INTO wiki_html_cache (id, html, plugin_hash, generated_at)
+                   VALUES (1, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                   html = excluded.html, plugin_hash = excluded.plugin_hash,
+                   generated_at = excluded.generated_at""",
+                (html, plugin_hash, now),
+            )
+            conn.commit()
+            conn.close()
+
+    def clear_html_cache(self):
+        """Clear cached HTML (called when plugins change)."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM wiki_html_cache")
+            conn.commit()
+            conn.close()
+
+    # =========================================================================
+    # Sync Callbacks
+    # =========================================================================
+
+    def register_sync_callback(self, callback: Callable, events: list[str] = None):
+        """Register a callback for tiddler changes."""
+        if events is None:
+            events = ["all"]
+        self._sync_callbacks.append({"callback": callback, "events": events})
+
+    def unregister_sync_callback(self, callback: Callable):
+        """Remove a sync callback."""
+        self._sync_callbacks = [
+            cb for cb in self._sync_callbacks if cb["callback"] != callback
+        ]
+
+    def _trigger_sync_callbacks(self, event: str, title: str, data: str = None):
+        """Fire registered sync callbacks."""
+        # Skip phantom and conflict tiddlers
+        if title.startswith("$:/DeletedTiddlers/"):
+            print(f"[TiddlerStore] Skipping sync callback for phantom tiddler: {title}")
+            return
+        if title.startswith("[CONFLICT]"):
+            print(f"[TiddlerStore] Skipping sync callback for conflict tiddler: {title}")
+            return
+
+        for cb_info in self._sync_callbacks:
+            if "all" in cb_info["events"] or event in cb_info["events"]:
+                try:
+                    cb_info["callback"](event, title, data)
+                except Exception as e:
+                    print(f"[TiddlerStore] Sync callback error: {e}")
+
+    # =========================================================================
+    # Metadata
+    # =========================================================================
+
+    def record_html_save(self):
+        """Record timestamp of HTML save."""
+        now = datetime.utcnow().strftime("%Y%m%d%H%M%S") + "000"
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                "REPLACE INTO wiki_metadata (key, value) VALUES ('last_html_save', ?)",
+                (now,),
+            )
+            conn.commit()
+            conn.close()
+
+    def get_last_html_save(self) -> Optional[str]:
+        """Get timestamp of last HTML save."""
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT value FROM wiki_metadata WHERE key = 'last_html_save'"
+            )
+            row = cursor.fetchone()
+            conn.close()
+        return row[0] if row else None
 
     def get_updated_tiddlers(
         self, since_timestamp: str = None, current_tiddlers: list = None
     ) -> dict:
-        """Get tiddlers that have been modified or deleted since a given timestamp.
+        """Get tiddlers modified since timestamp (used by TiddlyWiki syncer).
 
-        Uses json_extract to query the 'modified' field from within the JSON data.
-
-        On first sync (when since_timestamp is None), uses the last HTML save timestamp
-        as the baseline to avoid loading tiddlers that are already in the HTML file.
-
-        This function reports SQLite→TiddlyWiki changes only:
-        - Modifications: Tiddlers in SQLite that were modified since last sync
-        - Deletions: Tiddlers that exist in TiddlyWiki but were deleted from SQLite (external deletions)
-
-        Args:
-            since_timestamp: TiddlyWiki timestamp format (e.g., '20260106120000000')
-                           or ISO format. If None, uses last HTML save timestamp.
-            current_tiddlers: List of tiddler titles currently loaded in TiddlyWiki.
-                            Used for deletion detection. If None, deletions won't be detected.
+        Returns resolved tiddler changes across all bags.
 
         Returns:
-            dict: {
-                'modifications': [list of tiddler titles that were modified in SQLite],
-                'deletions': [list of tiddler titles that were deleted from SQLite]
-            }
+            dict with modifications (list of titles) and deletions (list of titles)
         """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
+        modifications = []
+        deletions = []
+
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path))
+            cursor = conn.cursor()
 
             if since_timestamp is None:
-                # First sync after HTML load - use last HTML save timestamp as baseline
-                # This avoids loading tiddlers that are already embedded in the HTML file
+                # First sync — return all resolved non-system tiddlers
                 last_html_save = self.get_last_html_save()
+                if not last_html_save:
+                    print("[TiddlerStore] First sync, no HTML save - returning all tiddlers")
+                    resolved = self.get_resolved_tiddler_set()
+                    modifications = [
+                        t.get("title", "") for t in resolved
+                        if not t.get("title", "").startswith("$:/")
+                    ]
+                else:
+                    # Return tiddlers modified after last save
+                    recipe = self.get_recipe()
+                    bag_ids = [b["bag_id"] for b in recipe] if recipe else [self.recipe_id]
 
-                if last_html_save is None:
-                    # No HTML save recorded yet - return all tiddlers
-                    # (New database or pre-existing database before this feature)
-                    print(
-                        "[TiddlerStore] First sync, no HTML save recorded - returning all tiddlers"
-                    )
-                    cursor.execute(
-                        "SELECT title FROM tiddlers WHERE title NOT LIKE '$:/%'"
-                    )
-                    rows = cursor.fetchall()
-                    modifications = [row[0] for row in rows]
-                    print(f"[TiddlerStore] Found {len(modifications)} tiddlers")
-                    return {"modifications": modifications, "deletions": []}
-
-                # Return tiddlers modified AFTER the last HTML save
-                print(
-                    f"[TiddlerStore] First sync, using last HTML save as baseline: {last_html_save}"
-                )
-                cursor.execute(
-                    """
-                    SELECT title FROM tiddlers
-                    WHERE json_extract(tiddler_data, '$.modified') > ?
-                    AND title NOT LIKE '$:/%'
-                    """,
-                    (last_html_save,),
-                )
-                rows = cursor.fetchall()
-                modifications = [row[0] for row in rows]
-                print(
-                    f"[TiddlerStore] Found {len(modifications)} tiddlers modified after HTML save"
-                )
-
-                # Detect deletions
-                deletions = self._detect_deletions(cursor, current_tiddlers)
-
-                return {"modifications": modifications, "deletions": deletions}
+                    seen_titles = set()
+                    for bag_id in bag_ids:
+                        cursor.execute(
+                            """SELECT title FROM tiddlers
+                               WHERE bag_id = ?
+                               AND json_extract(tiddler_data, '$.modified') > ?
+                               AND title NOT LIKE '$:/%'""",
+                            (bag_id, last_html_save),
+                        )
+                        for row in cursor.fetchall():
+                            if row[0] not in seen_titles:
+                                modifications.append(row[0])
+                                seen_titles.add(row[0])
             else:
-                # Subsequent syncs - use provided timestamp
-                # Convert ISO timestamp to TiddlyWiki format for comparison
+                # Incremental sync — tiddlers modified after given timestamp
                 tw_timestamp = self._iso_to_tiddlywiki_timestamp(since_timestamp)
 
-                cursor.execute(
-                    """
-                    SELECT title FROM tiddlers
-                    WHERE json_extract(tiddler_data, '$.modified') > ?
-                    AND title NOT LIKE '$:/%'
-                    """,
-                    (tw_timestamp,),
-                )
-                rows = cursor.fetchall()
-                modifications = [row[0] for row in rows]
+                recipe = self.get_recipe()
+                bag_ids = [b["bag_id"] for b in recipe] if recipe else [self.recipe_id]
+
+                seen_titles = set()
+                for bag_id in bag_ids:
+                    cursor.execute(
+                        """SELECT title FROM tiddlers
+                           WHERE bag_id = ?
+                           AND json_extract(tiddler_data, '$.modified') > ?
+                           AND title NOT LIKE '$:/%'""",
+                        (bag_id, tw_timestamp),
+                    )
+                    for row in cursor.fetchall():
+                        if row[0] not in seen_titles:
+                            modifications.append(row[0])
+                            seen_titles.add(row[0])
 
                 # Detect deletions
                 deletions = self._detect_deletions(cursor, current_tiddlers)
 
-                return {"modifications": modifications, "deletions": deletions}
+            conn.close()
 
-    def _detect_deletions(self, cursor, current_tiddlers: list) -> list:
-        """Detect tiddlers that were deleted from SQLite (external deletions).
+        return {"modifications": modifications, "deletions": deletions}
 
-        Reports SQLite→TiddlyWiki deletions: tiddlers that TiddlyWiki has in memory
-        but are missing from SQLite (were deleted externally from the database).
-
-        System tiddlers ($:/) are excluded as they are stored but not synced back.
-
-        Args:
-            cursor: Database cursor
-            current_tiddlers: List of tiddler titles currently loaded in TiddlyWiki
-
-        Returns:
-            list: Titles of tiddlers that exist in TiddlyWiki but not in SQLite (were deleted from SQLite)
-        """
-        if current_tiddlers is None:
-            # No current tiddlers provided - can't detect deletions
+    def _detect_deletions(self, cursor, current_tiddlers: list = None) -> list:
+        """Detect tiddlers deleted from SQLite (resolved set)."""
+        if not current_tiddlers:
             return []
 
-        # Get non-system tiddler titles from SQLite (exclude $:/)
-        # System tiddlers are stored but never synced back, so ignore them for deletion detection
-        cursor.execute("SELECT title FROM tiddlers WHERE title NOT LIKE '$:/%'")
-        rows = cursor.fetchall()
-        sqlite_tiddlers = set(row[0] for row in rows)
-
-        # Filter out system tiddlers from current_tiddlers as well
-        current_set = set(t for t in current_tiddlers if not t.startswith("$:/"))
-
-        # Tiddlers in TiddlyWiki but NOT in SQLite were deleted from SQLite (external deletion)
-        # This reports SQLite→TiddlyWiki changes (what TiddlyWiki needs to know about)
-        deletions = list(current_set - sqlite_tiddlers)
-
-        if deletions:
-            print(
-                f"[TiddlerStore] Detected {len(deletions)} external SQLite deletions: {deletions[:5]}"
-            )
-
-        return deletions
-
-    def get_all_tiddlers_as_list(self) -> list:
-        """Get all tiddlers as a list of dictionaries for HTML injection.
-
-        Returns:
-            list: List of tiddler dictionaries (parsed from JSON)
-        """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute("SELECT tiddler_data FROM tiddlers")
-            rows = cursor.fetchall()
-
-            tiddlers = []
-            for row in rows:
-                try:
-                    # Parse the JSON string to a dictionary
-                    tiddler_dict = json.loads(row[0])
-                    tiddlers.append(tiddler_dict)
-                except json.JSONDecodeError as e:
-                    print(f"[TiddlerStore] Error parsing tiddler JSON: {e}")
-                    continue
-
-            print(
-                f"[TiddlerStore] Retrieved {len(tiddlers)} tiddlers for HTML injection"
-            )
-            return tiddlers
-
-    # =========================================================================
-    # Wiki HTML Cache Methods
-    # =========================================================================
-
-    def compute_plugin_hash(self) -> str:
-        """Compute a hash of all plugin/theme/rawmarkup tiddlers for cache invalidation.
-
-        Returns:
-            str: SHA256 hex digest, or empty string if no relevant tiddlers.
-        """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                """
-                SELECT title,
-                       json_extract(tiddler_data, '$.version') as version
-                FROM tiddlers
-                WHERE json_extract(tiddler_data, '$."plugin-type"') IS NOT NULL
-                   OR json_extract(tiddler_data, '$.tags') LIKE '%$:/tags/RawMarkup%'
-                   OR title LIKE '$:/themes/%'
-                ORDER BY title
-                """
-            )
-            rows = cursor.fetchall()
-
-        if not rows:
-            return ""
-
-        parts = [f"{title}:{version or ''}" for title, version in rows]
-        combined = "|".join(parts)
-        return hashlib.sha256(combined.encode("utf-8")).hexdigest()
-
-    def get_cached_html(self, plugin_hash: str) -> Optional[str]:
-        """Return cached baked HTML if plugin_hash matches.
-
-        Args:
-            plugin_hash: The current plugin hash
-
-        Returns:
-            str: Cached HTML content, or None if cache is missing or stale.
-        """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                "SELECT html, plugin_hash FROM wiki_html_cache WHERE id = 1"
-            )
-            row = cursor.fetchone()
-
-        if not row:
-            print(f"[TiddlerStore] HTML cache empty for wiki {self.wiki_id}")
-            return None
-
-        cached_html, cached_hash = row
-        if cached_hash != plugin_hash:
-            print(
-                f"[TiddlerStore] HTML cache stale for wiki {self.wiki_id}: "
-                f"stored={cached_hash[:8]}, current={plugin_hash[:8] if plugin_hash else 'empty'}"
-            )
-            return None
-
-        print(f"[TiddlerStore] HTML cache hit for wiki {self.wiki_id}")
-        return cached_html
-
-    def update_html_cache(self, html: str, plugin_hash: str):
-        """Store baked HTML in the SQLite cache.
-
-        Args:
-            html: The complete baked HTML string.
-            plugin_hash: The plugin hash at the time of baking.
-        """
-        now = datetime.utcnow().isoformat() + "Z"
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                """
-                INSERT INTO wiki_html_cache (id, html, plugin_hash, generated_at)
-                VALUES (1, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    html = excluded.html,
-                    plugin_hash = excluded.plugin_hash,
-                    generated_at = excluded.generated_at
-                """,
-                (html, plugin_hash, now),
-            )
-            self.db_conn.commit()
-        print(
-            f"[TiddlerStore] HTML cache updated for wiki {self.wiki_id}, "
-            f"hash={plugin_hash[:8] if plugin_hash else 'empty'}, size={len(html)} bytes"
+        # Get resolved non-system tiddler titles
+        resolved = self.get_resolved_tiddler_set()
+        sqlite_titles = set(
+            t.get("title", "") for t in resolved if not t.get("title", "").startswith("$:/")
         )
 
-    def clear_html_cache(self):
-        """Invalidate the HTML cache (e.g., after a plugin tiddler changes)."""
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute("DELETE FROM wiki_html_cache WHERE id = 1")
-            self.db_conn.commit()
-        print(f"[TiddlerStore] HTML cache cleared for wiki {self.wiki_id}")
+        current_set = set(t for t in current_tiddlers if not t.startswith("$:/"))
+
+        # Tiddlers in TiddlyWiki but not in resolved set were deleted
+        return list(current_set - sqlite_titles)
+
+    @staticmethod
+    def _iso_to_tiddlywiki_timestamp(iso_timestamp: str) -> str:
+        """Convert ISO timestamp to TiddlyWiki format (YYYYMMDDHHMMSSmmm)."""
+        try:
+            clean = iso_timestamp.replace("Z", "").replace("T", " ")
+            if "." in clean:
+                dt = datetime.strptime(clean, "%Y-%m-%d %H:%M:%S.%f")
+            else:
+                dt = datetime.strptime(clean, "%Y-%m-%d %H:%M:%S")
+            return dt.strftime("%Y%m%d%H%M%S") + f"{dt.microsecond // 1000:03d}"
+        except (ValueError, AttributeError):
+            return iso_timestamp
 
     # =========================================================================
-    # Sync Callback Methods
-    # =========================================================================
-
-    def register_sync_callback(
-        self, callback: Callable, events: Optional[list[str]] = None
-    ):
-        """Register a callback for sync events.
-
-        Args:
-            callback: Function to call on sync events. Signature: (event, title, data=None)
-            events: List of events to listen for: ['put', 'delete', 'all']
-                   Default is ['all'] which triggers on all events.
-        """
-        if events is None:
-            events = ['all']
-        self._sync_callbacks.append((callback, events))
-        print(f"[TiddlerStore] Registered sync callback for events: {events}")
-
-    def unregister_sync_callback(self, callback: Callable):
-        """Unregister a sync callback.
-
-        Args:
-            callback: The callback function to remove
-        """
-        self._sync_callbacks = [
-            (cb, events) for cb, events in self._sync_callbacks if cb != callback
-        ]
-
-    def _trigger_sync_callbacks(
-        self, event: str, title: str, data: Optional[str] = None
-    ):
-        """Trigger registered sync callbacks.
-
-        Args:
-            event: The event type ('put' or 'delete')
-            title: The tiddler title
-            data: The tiddler data (for 'put' events)
-        """
-        # Skip phantom tiddlers - they should not be synced to S3
-        if title.startswith('$:/DeletedTiddlers/'):
-            print(f"[TiddlerStore] Skipping sync callback for phantom tiddler: {title}")
-            return
-
-        # Skip conflict tiddlers - they are LOCAL-ONLY and should not be synced to S3
-        if title.startswith('[CONFLICT]'):
-            print(f"[TiddlerStore] Skipping sync callback for conflict tiddler: {title}")
-            return
-
-        print(f"[TiddlerStore] _trigger_sync_callbacks: event={event}, title={title}, num_callbacks={len(self._sync_callbacks)}")
-        for callback, events in self._sync_callbacks:
-            if 'all' in events or event in events:
-                try:
-                    print(f"[TiddlerStore] Invoking callback for: {title}")
-                    callback(event, title, data)
-                except Exception as e:
-                    print(f"[TiddlerStore] Sync callback error: {e}")
-                    import traceback
-                    traceback.print_exc()
-
-    # =========================================================================
-    # S3 ETag Cache Methods
+    # Utility
     # =========================================================================
 
     @staticmethod
     def title_to_hash(title: str) -> str:
-        """Convert tiddler title to SHA256 hash.
-
-        Args:
-            title: Tiddler title
-
-        Returns:
-            SHA256 hash of the title
-        """
-        return hashlib.sha256(title.encode('utf-8')).hexdigest()
-
-    def get_etag_cache(self, title: str) -> Optional[dict]:
-        """Get cached ETag info for a tiddler.
-
-        Args:
-            title: Tiddler title
-
-        Returns:
-            dict with cache info, or None if not cached
-        """
-        title_hash = self.title_to_hash(title)
-
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                """
-                SELECT title_hash, title, local_etag, remote_etag,
-                       last_sync_time, sync_status
-                FROM s3_etag_cache WHERE title_hash = ?
-                """,
-                (title_hash,)
-            )
-            row = cursor.fetchone()
-
-            if row:
-                return {
-                    "title_hash": row[0],
-                    "title": row[1],
-                    "local_etag": row[2],
-                    "remote_etag": row[3],
-                    "last_sync_time": row[4],
-                    "sync_status": row[5]
-                }
-            return None
-
-    def update_etag_cache(
-        self,
-        title: str,
-        local_etag: Optional[str] = None,
-        remote_etag: Optional[str] = None,
-        sync_status: str = 'synced'
-    ):
-        """Update ETag cache for a tiddler.
-
-        Args:
-            title: Tiddler title
-            local_etag: ETag after local upload to S3
-            remote_etag: ETag from S3 listing
-            sync_status: 'synced', 'pending_push', 'pending_pull', 'conflict'
-        """
-        title_hash = self.title_to_hash(title)
-        now = datetime.utcnow().isoformat() + 'Z'
-
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                """
-                INSERT INTO s3_etag_cache (title_hash, title, local_etag, remote_etag,
-                                          last_sync_time, sync_status)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(title_hash) DO UPDATE SET
-                    local_etag = COALESCE(?, local_etag),
-                    remote_etag = COALESCE(?, remote_etag),
-                    last_sync_time = ?,
-                    sync_status = ?
-                """,
-                (title_hash, title, local_etag, remote_etag, now, sync_status,
-                 local_etag, remote_etag, now, sync_status)
-            )
-            self.db_conn.commit()
-
-    def get_all_etag_cache(self) -> dict:
-        """Get all cached ETags as a dict mapping title_hash to info.
-
-        Returns:
-            dict: {title_hash: {title, local_etag, remote_etag, ...}, ...}
-        """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                """
-                SELECT title_hash, title, local_etag, remote_etag,
-                       last_sync_time, sync_status
-                FROM s3_etag_cache
-                """
-            )
-            rows = cursor.fetchall()
-
-            return {
-                row[0]: {
-                    "title_hash": row[0],
-                    "title": row[1],
-                    "local_etag": row[2],
-                    "remote_etag": row[3],
-                    "last_sync_time": row[4],
-                    "sync_status": row[5]
-                }
-                for row in rows
-            }
-
-    def delete_etag_cache(self, title: str):
-        """Delete ETag cache entry for a tiddler.
-
-        Args:
-            title: Tiddler title
-        """
-        title_hash = self.title_to_hash(title)
-
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                "DELETE FROM s3_etag_cache WHERE title_hash = ?",
-                (title_hash,)
-            )
-            self.db_conn.commit()
-
-    # =========================================================================
-    # Offline Queue Methods
-    # =========================================================================
-
-    def add_to_offline_queue(
-        self, title: str, operation: str, tiddler_data: Optional[str] = None
-    ):
-        """Add a tiddler operation to the offline queue.
-
-        Args:
-            title: Tiddler title
-            operation: 'put' or 'delete'
-            tiddler_data: Tiddler JSON data (for 'put' operations)
-        """
-        now = datetime.utcnow().isoformat() + 'Z'
-
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            # Use REPLACE to update existing entry for same title/operation
-            cursor.execute(
-                """
-                INSERT INTO offline_queue (title, operation, tiddler_data, queued_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(title, operation) DO UPDATE SET
-                    tiddler_data = ?,
-                    queued_at = ?,
-                    retry_count = 0,
-                    last_error = NULL
-                """,
-                (title, operation, tiddler_data, now, tiddler_data, now)
-            )
-            self.db_conn.commit()
-            print(f"[TiddlerStore] Queued offline operation: {operation} {title}")
-
-    def get_offline_queue(self) -> list[dict]:
-        """Get all pending offline operations in order.
-
-        Returns:
-            list of dicts with operation details
-        """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                """
-                SELECT id, title, operation, tiddler_data, queued_at,
-                       retry_count, last_error
-                FROM offline_queue
-                ORDER BY queued_at ASC
-                """
-            )
-            rows = cursor.fetchall()
-
-            return [
-                {
-                    "id": row[0],
-                    "title": row[1],
-                    "operation": row[2],
-                    "tiddler_data": row[3],
-                    "queued_at": row[4],
-                    "retry_count": row[5],
-                    "last_error": row[6]
-                }
-                for row in rows
-            ]
-
-    def remove_from_offline_queue(self, queue_id: int):
-        """Remove an item from the offline queue.
-
-        Args:
-            queue_id: The queue item ID
-        """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute("DELETE FROM offline_queue WHERE id = ?", (queue_id,))
-            self.db_conn.commit()
-
-    def update_offline_queue_error(self, queue_id: int, error: str):
-        """Update retry count and error for a queue item.
-
-        Args:
-            queue_id: The queue item ID
-            error: Error message
-        """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute(
-                """
-                UPDATE offline_queue
-                SET retry_count = retry_count + 1, last_error = ?
-                WHERE id = ?
-                """,
-                (error, queue_id)
-            )
-            self.db_conn.commit()
-
-    def get_offline_queue_count(self) -> int:
-        """Get count of pending offline operations.
-
-        Returns:
-            int: Number of pending operations
-        """
-        with self.db_lock:
-            cursor = self.db_conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM offline_queue")
-            return cursor.fetchone()[0]
-
-    # =========================================================================
-    # Utility Methods
-    # =========================================================================
-
-    def get_cached_remote_etag(self, title: str) -> Optional[str]:
-        """Get the cached remote ETag for a tiddler.
-
-        Args:
-            title: Tiddler title
-
-        Returns:
-            The cached remote ETag, or None if not cached
-        """
-        cache = self.get_etag_cache(title)
-        return cache["remote_etag"] if cache else None
+        """Convert tiddler title to SHA256 hash."""
+        return hashlib.sha256(title.encode("utf-8")).hexdigest()
 
     def close(self):
         """Close the database connection."""
-        if hasattr(self, "db_conn"):
-            self.db_conn.close()
-            print(f"[TiddlerStore] Closed database for wiki {self.wiki_id}")
-
-    def __del__(self):
-        """Clean up database connection when store is destroyed."""
-        self.close()
+        pass  # Connections are opened/closed per operation for thread safety

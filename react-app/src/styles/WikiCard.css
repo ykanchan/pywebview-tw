@@ -41,6 +41,20 @@
   flex-shrink: 0;
 }
 
+.local-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #6366f1;
+  background: rgba(99, 102, 241, 0.1);
+  border: 1px solid rgba(99, 102, 241, 0.3);
+  border-radius: 12px;
+  white-space: nowrap;
+}
+
 .sync-badge {
   display: flex;
   align-items: center;
@@ -131,6 +145,72 @@
 
 .btn-delete {
   flex: 1;
+}
+
+/* Bag chips */
+.bag-chips,
+.bag-usage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+  align-items: center;
+}
+
+.usage-label {
+  font-size: 0.75rem;
+  color: var(--text-tertiary);
+  font-weight: 500;
+}
+
+.bag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  font-size: 0.7rem;
+  border: 1px solid;
+  border-radius: 12px;
+  background: var(--bg-secondary);
+}
+
+.bag-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.bag-chip-name {
+  color: var(--text-primary);
+  font-weight: 500;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bag-chip-access {
+  color: var(--text-tertiary);
+  font-size: 0.65rem;
+}
+
+.bag-count-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-tertiary, #f3f4f6);
+  padding: 2px 8px;
+  border-radius: 10px;
+  white-space: nowrap;
+}
+
+/* Bag card variant */
+.bag-card .wiki-card-footer {
+  justify-content: flex-end;
+}
+
+.bag-card .wiki-card-footer .btn {
+  flex: 0 0 auto;
 }
 
 /* Responsive design */

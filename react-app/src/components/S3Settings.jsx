@@ -14,14 +14,14 @@ const AWS_REGIONS = [
   { value: 'ap-southeast-2', label: 'Asia Pacific (Sydney)' },
 ];
 
-const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
+const S3Settings = ({ onClose, recipes, onRefreshData }) => {
   const [config, setConfig] = useState({
     bucket: '',
     region: 'us-east-1',
     accessKey: '',
     secretKey: '',
     masterPassword: '',
-    confirmPassword: ''
+    confirmPassword: '',
   });
   const [existingConfig, setExistingConfig] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -31,11 +31,11 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
   const [testResult, setTestResult] = useState(null);
   const [syncResult, setSyncResult] = useState(null);
   const [error, setError] = useState(null);
-  const [wikisWithS3, setWikisWithS3] = useState([]);
+  const [recipesWithS3, setRecipesWithS3] = useState([]);
 
   useEffect(() => {
     loadConfig();
-    loadWikisS3Config();
+    loadRecipesS3Config();
   }, []);
 
   const loadConfig = async () => {
@@ -47,7 +47,7 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
         setConfig(prev => ({
           ...prev,
           bucket: result.bucket || '',
-          region: result.region || 'us-east-1'
+          region: result.region || 'us-east-1',
         }));
       }
     } catch (err) {
@@ -58,12 +58,12 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
     }
   };
 
-  const loadWikisS3Config = async () => {
+  const loadRecipesS3Config = async () => {
     try {
-      const result = await window.pywebview.api.get_all_wikis_s3_config();
-      setWikisWithS3(result);
+      const result = await window.pywebview.api.get_all_recipes_s3_config();
+      setRecipesWithS3(result);
     } catch (err) {
-      console.error('Failed to load wikis S3 config:', err);
+      console.error('Failed to load recipes S3 config:', err);
     }
   };
 
@@ -71,7 +71,6 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
     e.preventDefault();
     setError(null);
 
-    // Validate passwords match if setting up new config
     if (!existingConfig?.configured) {
       if (config.masterPassword !== config.confirmPassword) {
         setError('Passwords do not match');
@@ -83,7 +82,6 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
       }
     }
 
-    // Validate required fields
     if (!config.bucket || !config.region || !config.accessKey || !config.secretKey) {
       setError('Please fill in all required fields');
       return;
@@ -102,7 +100,6 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
       if (result.success) {
         setTestResult({ success: true, message: 'Configuration saved successfully!' });
         await loadConfig();
-        // Clear sensitive fields
         setConfig(prev => ({
           ...prev,
           accessKey: '',
@@ -124,47 +121,38 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
   const handleTestConnection = async () => {
     setTestResult(null);
     setTesting(true);
-
     try {
       const result = await window.pywebview.api.test_s3_connection(config.masterPassword);
       setTestResult(result);
     } catch (err) {
-      console.error('Failed to test connection:', err);
       setTestResult({ success: false, error: 'unknown', message: String(err) });
     } finally {
       setTesting(false);
     }
   };
 
-  const handleToggleWikiS3 = async (wikiId, enabled) => {
+  const handleToggleRecipeS3 = async (recipeId, enabled) => {
     try {
-      await window.pywebview.api.set_wiki_s3_enabled(wikiId, enabled);
-      await loadWikisS3Config();
-      if (onRefreshWikis) {
-        onRefreshWikis();
-      }
+      await window.pywebview.api.set_recipe_s3_enabled(recipeId, enabled);
+      await loadRecipesS3Config();
+      if (onRefreshData) onRefreshData();
     } catch (err) {
-      console.error('Failed to toggle wiki S3:', err);
-      setError('Failed to update wiki S3 setting');
+      console.error('Failed to toggle recipe S3:', err);
+      setError('Failed to update recipe S3 setting');
     }
   };
 
   const handleDeleteConfig = async () => {
-    if (window.confirm('Are you sure you want to delete your S3 configuration? This will disable cloud sync for all wikis.')) {
+    if (window.confirm('Delete your S3 configuration? This will disable cloud sync for all recipes.')) {
       try {
         await window.pywebview.api.delete_s3_config();
         setExistingConfig(null);
         setConfig({
-          bucket: '',
-          region: 'us-east-1',
-          accessKey: '',
-          secretKey: '',
-          masterPassword: '',
-          confirmPassword: ''
+          bucket: '', region: 'us-east-1', accessKey: '', secretKey: '',
+          masterPassword: '', confirmPassword: '',
         });
-        await loadWikisS3Config();
+        await loadRecipesS3Config();
       } catch (err) {
-        console.error('Failed to delete S3 config:', err);
         setError('Failed to delete configuration');
       }
     }
@@ -173,26 +161,18 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
   const handleSyncRegistry = async () => {
     setSyncResult(null);
     setSyncing(true);
-
     try {
       const result = await window.pywebview.api.sync_registry();
-      console.log('[S3Settings] Sync result:', result);
-
       if (result.success) {
         const pull = result.pull || {};
-        const message = `Synced! Added: ${pull.added || 0}, Updated: ${pull.updated || 0}`;
+        const message = `Synced! Added recipes: ${pull.added_recipes || 0}, bags: ${pull.added_bags || 0}`;
         setSyncResult({ success: true, message });
-
-        // Refresh wiki list
-        await loadWikisS3Config();
-        if (onRefreshWikis) {
-          onRefreshWikis();
-        }
+        await loadRecipesS3Config();
+        if (onRefreshData) onRefreshData();
       } else {
         setSyncResult({ success: false, message: result.error || 'Sync failed' });
       }
     } catch (err) {
-      console.error('Failed to sync registry:', err);
       setSyncResult({ success: false, message: String(err) });
     } finally {
       setSyncing(false);
@@ -245,22 +225,16 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
             <div className="form-group">
               <label htmlFor="bucket">Bucket Name *</label>
               <input
-                type="text"
-                id="bucket"
-                value={config.bucket}
+                type="text" id="bucket" value={config.bucket}
                 onChange={(e) => setConfig(prev => ({ ...prev, bucket: e.target.value }))}
-                placeholder="my-tiddlywiki-bucket"
-                required
+                placeholder="my-tiddlywiki-bucket" required
               />
             </div>
 
             <div className="form-group">
               <label htmlFor="region">Region *</label>
-              <select
-                id="region"
-                value={config.region}
-                onChange={(e) => setConfig(prev => ({ ...prev, region: e.target.value }))}
-              >
+              <select id="region" value={config.region}
+                onChange={(e) => setConfig(prev => ({ ...prev, region: e.target.value }))}>
                 {AWS_REGIONS.map(r => (
                   <option key={r.value} value={r.value}>{r.label}</option>
                 ))}
@@ -270,9 +244,7 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
             <div className="form-group">
               <label htmlFor="accessKey">Access Key ID *</label>
               <input
-                type="text"
-                id="accessKey"
-                value={config.accessKey}
+                type="text" id="accessKey" value={config.accessKey}
                 onChange={(e) => setConfig(prev => ({ ...prev, accessKey: e.target.value }))}
                 placeholder={existingConfig?.configured ? '(unchanged)' : 'AKIAIOSFODNN7EXAMPLE'}
                 required={!existingConfig?.configured}
@@ -282,9 +254,7 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
             <div className="form-group">
               <label htmlFor="secretKey">Secret Access Key *</label>
               <input
-                type="password"
-                id="secretKey"
-                value={config.secretKey}
+                type="password" id="secretKey" value={config.secretKey}
                 onChange={(e) => setConfig(prev => ({ ...prev, secretKey: e.target.value }))}
                 placeholder={existingConfig?.configured ? '(unchanged)' : ''}
                 required={!existingConfig?.configured}
@@ -297,7 +267,7 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
             <p className="form-hint">
               {existingConfig?.configured
                 ? 'Enter your master password to unlock S3 sync or update credentials.'
-                : 'Create a master password to encrypt your S3 credentials. You\'ll need this password each time you start the app.'}
+                : 'Create a master password to encrypt your S3 credentials.'}
             </p>
 
             <div className="form-group">
@@ -305,12 +275,9 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
                 {existingConfig?.configured ? 'Master Password' : 'Create Password *'}
               </label>
               <input
-                type="password"
-                id="masterPassword"
-                value={config.masterPassword}
+                type="password" id="masterPassword" value={config.masterPassword}
                 onChange={(e) => setConfig(prev => ({ ...prev, masterPassword: e.target.value }))}
-                placeholder="Enter password"
-                required
+                placeholder="Enter password" required
               />
             </div>
 
@@ -318,39 +285,24 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
               <div className="form-group">
                 <label htmlFor="confirmPassword">Confirm Password *</label>
                 <input
-                  type="password"
-                  id="confirmPassword"
-                  value={config.confirmPassword}
+                  type="password" id="confirmPassword" value={config.confirmPassword}
                   onChange={(e) => setConfig(prev => ({ ...prev, confirmPassword: e.target.value }))}
-                  placeholder="Confirm password"
-                  required
+                  placeholder="Confirm password" required
                 />
               </div>
             )}
           </div>
 
           <div className="form-actions">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={handleTestConnection}
-              disabled={testing || !config.masterPassword}
-            >
+            <button type="button" className="btn btn-secondary" onClick={handleTestConnection}
+              disabled={testing || !config.masterPassword}>
               {testing ? 'Testing...' : 'Test Connection'}
             </button>
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={saving}
-            >
+            <button type="submit" className="btn btn-primary" disabled={saving}>
               {saving ? 'Saving...' : 'Save Configuration'}
             </button>
             {existingConfig?.configured && (
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={handleDeleteConfig}
-              >
+              <button type="button" className="btn btn-danger" onClick={handleDeleteConfig}>
                 Delete Config
               </button>
             )}
@@ -359,27 +311,20 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
 
         {existingConfig?.configured && existingConfig?.unlocked && (
           <div className="form-section sync-actions">
-            <h3>Sync Wiki List</h3>
+            <h3>Sync Registry</h3>
             <p className="form-hint">
-              Sync your wiki list across devices. This downloads wikis from S3 and uploads your local wikis.
+              Sync your recipe and bag registry across devices.
             </p>
-            <button
-              type="button"
-              className="btn btn-primary sync-btn"
-              onClick={handleSyncRegistry}
-              disabled={syncing}
-            >
+            <button type="button" className="btn btn-primary sync-btn"
+              onClick={handleSyncRegistry} disabled={syncing}>
               {syncing ? (
-                <>
-                  <span className="spinner-small"></span>
-                  Syncing...
-                </>
+                <><span className="spinner-small"></span> Syncing...</>
               ) : (
                 <>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <path d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.66 0 3-4.03 3-9s-1.34-9-3-9m0 18c-1.66 0-3-4.03-3-9s1.34-9 3-9"/>
                   </svg>
-                  Sync Wiki List
+                  Sync Registry
                 </>
               )}
             </button>
@@ -388,28 +333,36 @@ const S3Settings = ({ onClose, wikis, onRefreshWikis }) => {
 
         {existingConfig?.configured && (
           <div className="form-section wiki-s3-settings">
-            <h3>Per-Wiki Sync Settings</h3>
-            <p className="form-hint">Enable or disable S3 sync for individual wikis.</p>
+            <h3>Per-Recipe Sync Settings</h3>
+            <p className="form-hint">Enable or disable S3 sync for individual recipes.</p>
 
             <div className="wiki-s3-list">
-              {wikisWithS3.length === 0 ? (
-                <p className="no-wikis">No wikis found. Create a wiki first.</p>
+              {recipesWithS3.length === 0 ? (
+                <p className="no-wikis">No recipes found. Create a recipe first.</p>
               ) : (
-                wikisWithS3.map(wiki => (
-                  <div key={wiki.id} className="wiki-s3-item">
+                recipesWithS3.map(recipe => (
+                  <div key={recipe.id} className="wiki-s3-item">
                     <div className="wiki-info">
-                      <span className="wiki-name">{wiki.name}</span>
-                      {wiki.last_sync && (
+                      <span className="wiki-name">
+                        {recipe.name}
+                        {recipe.local_only && (
+                          <span style={{ fontSize: '0.7rem', color: '#6366f1', marginLeft: '6px' }}>
+                            (local only)
+                          </span>
+                        )}
+                      </span>
+                      {recipe.last_sync && (
                         <span className="wiki-last-sync">
-                          Last sync: {new Date(wiki.last_sync).toLocaleString()}
+                          Last sync: {new Date(recipe.last_sync).toLocaleString()}
                         </span>
                       )}
                     </div>
                     <label className="toggle-switch">
                       <input
                         type="checkbox"
-                        checked={wiki.s3_enabled}
-                        onChange={(e) => handleToggleWikiS3(wiki.id, e.target.checked)}
+                        checked={recipe.s3_enabled}
+                        onChange={(e) => handleToggleRecipeS3(recipe.id, e.target.checked)}
+                        disabled={recipe.local_only}
                       />
                       <span className="toggle-slider"></span>
                     </label>

@@ -1,20 +1,33 @@
 import React from 'react';
 import '../styles/Header.css';
 
-const Header = ({ onCreateNew, onOpenSettings, searchTerm, onSearchChange, s3Unlocked }) => {
+const Header = ({ activeView, onViewChange, onCreateNew, onOpenSettings, searchTerm, onSearchChange, s3Unlocked }) => {
   return (
     <header className="header">
       <div className="header-content">
         <div className="header-left">
           <h1 className="app-title">TiddlyWiki Manager</h1>
-          <p className="app-subtitle">Manage your personal wikis</p>
+          <div className="view-tabs">
+            <button
+              className={`tab-btn ${activeView === 'recipes' ? 'active' : ''}`}
+              onClick={() => onViewChange('recipes')}
+            >
+              Recipes
+            </button>
+            <button
+              className={`tab-btn ${activeView === 'bags' ? 'active' : ''}`}
+              onClick={() => onViewChange('bags')}
+            >
+              Bags
+            </button>
+          </div>
         </div>
 
         <div className="header-right">
           <div className="search-box">
             <input
               type="text"
-              placeholder="Search wikis..."
+              placeholder={`Search ${activeView}...`}
               value={searchTerm}
               onChange={(e) => onSearchChange(e.target.value)}
               className="search-input"
@@ -39,7 +52,7 @@ const Header = ({ onCreateNew, onOpenSettings, searchTerm, onSearchChange, s3Unl
             <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
               <path d="M10 4v12M4 10h12" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
             </svg>
-            New Wiki
+            New {activeView === 'recipes' ? 'Recipe' : 'Bag'}
           </button>
         </div>
       </div>

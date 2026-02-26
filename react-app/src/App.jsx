@@ -1,40 +1,50 @@
 import React, { useState, useEffect } from 'react';
 import Header from './components/Header';
-import WikiList from './components/WikiList';
-import CreateWikiForm from './components/CreateWikiForm';
-import EditWikiModal from './components/EditWikiModal';
+import RecipeList from './components/RecipeList';
+import BagList from './components/BagList';
+import CreateRecipeForm from './components/CreateRecipeForm';
+import CreateBagForm from './components/CreateBagForm';
+import EditRecipeModal from './components/EditRecipeModal';
 import Footer from './components/Footer';
 import S3Settings from './components/S3Settings';
 import MasterPasswordModal from './components/MasterPasswordModal';
 import './styles/App.css';
 
 function App() {
-  const [wikis, setWikis] = useState([]);
-  const [showCreateForm, setShowCreateForm] = useState(false);
-  const [showEditModal, setShowEditModal] = useState(false);
-  const [editingWiki, setEditingWiki] = useState(null);
+  const [recipes, setRecipes] = useState([]);
+  const [bags, setBags] = useState([]);
+  const [activeView, setActiveView] = useState('recipes');
+  const [showCreateRecipe, setShowCreateRecipe] = useState(false);
+  const [showCreateBag, setShowCreateBag] = useState(false);
+  const [showEditRecipe, setShowEditRecipe] = useState(false);
+  const [editingRecipe, setEditingRecipe] = useState(null);
   const [showS3Settings, setShowS3Settings] = useState(false);
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [s3Unlocked, setS3Unlocked] = useState(false);
   const [loading, setLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [error, setError] = useState(null);
+  const [templateUpdates, setTemplateUpdates] = useState({});
 
   useEffect(() => {
-    // Use pywebview event listener to wait for API to be ready
     const handlePywebviewReady = async () => {
-      console.log('[React] PyWebView ready event fired');
-      console.log('[React] API object:', window.pywebview.api);
-      loadWikis();
+      console.log('[React] PyWebView ready');
+      await loadData();
       await checkS3Config();
     };
-
-    // Listen for the pywebviewready event
     window.addEventListener('pywebviewready', handlePywebviewReady);
 
-    // Cleanup event listener on unmount
+    // Refresh data when window regains focus (e.g., after template editor closes)
+    const handleFocus = () => {
+      if (window.pywebview && window.pywebview.api) {
+        loadData();
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+
     return () => {
       window.removeEventListener('pywebviewready', handlePywebviewReady);
+      window.removeEventListener('focus', handleFocus);
     };
   }, []);
 
@@ -42,12 +52,10 @@ function App() {
     try {
       const hasCredentials = await window.pywebview.api.s3_credentials_exist();
       if (hasCredentials) {
-        // Check if already unlocked
         const config = await window.pywebview.api.get_s3_config();
         if (config.unlocked) {
           setS3Unlocked(true);
         } else {
-          // Show password modal
           setShowPasswordModal(true);
         }
       }
@@ -59,140 +67,186 @@ function App() {
   const handleS3Unlocked = async () => {
     setShowPasswordModal(false);
     setS3Unlocked(true);
-    console.log('[React] S3 sync unlocked');
-    // Reload wikis to show any new wikis synced from S3
-    await loadWikis();
+    await loadData();
+    checkTemplateUpdates();
   };
 
   const handleSkipS3 = () => {
     setShowPasswordModal(false);
     setS3Unlocked(false);
-    console.log('[React] S3 sync skipped for this session');
   };
 
-  const loadWikis = async () => {
-    console.log('[React] loadWikis called');
+  const loadData = async () => {
     setLoading(true);
     setError(null);
     try {
-      // Get wikis with S3 config info
-      const wikiList = await window.pywebview.api.get_all_wikis_s3_config();
-      console.log('[React] Received wiki list:', wikiList);
-      setWikis(wikiList);
-    } catch (error) {
-      // Fallback to list_wikis if get_all_wikis_s3_config fails
-      try {
-        const wikiList = await window.pywebview.api.list_wikis();
-        console.log('[React] Received wiki list (fallback):', wikiList);
-        setWikis(wikiList);
-      } catch (fallbackError) {
-        console.error('[React] Failed to load wikis:', fallbackError);
-        setError('Failed to load wikis. Please try again.');
-      }
+      const [recipeList, bagList] = await Promise.all([
+        window.pywebview.api.list_recipes(),
+        window.pywebview.api.list_bags(),
+      ]);
+      setRecipes(recipeList);
+      setBags(bagList);
+    } catch (err) {
+      console.error('[React] Failed to load data:', err);
+      setError('Failed to load data. Please try again.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleCreateWiki = async (wikiData) => {
+  const checkTemplateUpdates = async () => {
     try {
-      setError(null);
-      if (window.pywebview && window.pywebview.api) {
-        // Create the wiki
-        const newWiki = await window.pywebview.api.create_wiki(wikiData.name, wikiData.description);
-
-        // Enable S3 sync if requested
-        if (wikiData.s3Enabled && newWiki.id) {
-          await window.pywebview.api.set_wiki_s3_enabled(newWiki.id, true);
+      const recipeList = await window.pywebview.api.list_recipes();
+      const updates = {};
+      for (const recipe of recipeList) {
+        const hasTemplates = (recipe.bags || []).some(b => b.access === 'template');
+        if (hasTemplates) {
+          try {
+            const status = await window.pywebview.api.check_template_updates(recipe.id);
+            if (status && status.some(t => t.has_update)) {
+              updates[recipe.id] = status;
+            }
+          } catch (e) {
+            // Non-fatal
+          }
         }
-
-        await loadWikis(); // Refresh list
-        setShowCreateForm(false);
-      } else {
-        throw new Error('PyWebView API not available');
       }
-    } catch (error) {
-      console.error('Failed to create wiki:', error);
-      setError('Failed to create wiki. Please try again.');
-      throw error; // Re-throw to let form handle it
+      setTemplateUpdates(updates);
+    } catch (err) {
+      console.error('[React] Failed to check template updates:', err);
     }
   };
 
-  const handleEditWiki = (wiki) => {
-    setEditingWiki(wiki);
-    setShowEditModal(true);
-  };
-
-  const handleSaveWiki = async (wikiId, formData) => {
+  // Recipe operations
+  const handleCreateRecipe = async (data) => {
     try {
       setError(null);
-      if (window.pywebview && window.pywebview.api) {
-        // Update wiki metadata
-        await window.pywebview.api.update_wiki(wikiId, formData.name, formData.description);
-
-        // Update S3 sync setting
-        await window.pywebview.api.set_wiki_s3_enabled(wikiId, formData.s3Enabled);
-
-        await loadWikis(); // Refresh list
-        setShowEditModal(false);
-        setEditingWiki(null);
-      } else {
-        throw new Error('PyWebView API not available');
-      }
-    } catch (error) {
-      console.error('Failed to update wiki:', error);
-      setError('Failed to update wiki. Please try again.');
-      throw error;
+      await window.pywebview.api.create_recipe(
+        data.name, data.description, data.templateBagIds || [],
+        data.localOnly || false
+      );
+      await loadData();
+      setShowCreateRecipe(false);
+    } catch (err) {
+      console.error('Failed to create recipe:', err);
+      setError('Failed to create recipe.');
+      throw err;
     }
   };
 
-  const handleOpenWiki = async (wikiId) => {
+  const handleEditRecipe = (recipe) => {
+    setEditingRecipe(recipe);
+    setShowEditRecipe(true);
+  };
+
+  const handleSaveRecipe = async (recipeId, formData) => {
     try {
       setError(null);
-      if (window.pywebview && window.pywebview.api) {
-        const result = await window.pywebview.api.open_wiki(wikiId);
-
-        if (result.is_mobile) {
-          // Python handles everything via load_html()
-          console.log('[React] Mobile: Python loaded wiki via load_html()');
-        } else {
-          console.log('[React] Desktop: wiki opened in new window');
-        }
-      } else {
-        console.warn('PyWebView API not available');
+      await window.pywebview.api.update_recipe(recipeId, formData.name, formData.description, formData.local_only);
+      if (formData.bags) {
+        await window.pywebview.api.update_recipe_bags(recipeId, formData.bags);
       }
-    } catch (error) {
-      console.error('Failed to open wiki:', error);
-      setError('Failed to open wiki. Please try again.');
+      await loadData();
+      setShowEditRecipe(false);
+      setEditingRecipe(null);
+    } catch (err) {
+      console.error('Failed to update recipe:', err);
+      setError('Failed to update recipe.');
+      throw err;
     }
   };
 
-  const handleDeleteWiki = async (wikiId) => {
-    if (window.confirm('Are you sure you want to delete this wiki? This action cannot be undone.')) {
+  const handleOpenRecipe = async (recipeId) => {
+    try {
+      setError(null);
+      await window.pywebview.api.open_recipe(recipeId);
+    } catch (err) {
+      console.error('Failed to open recipe:', err);
+      setError('Failed to open recipe.');
+    }
+  };
+
+  const handleDeleteRecipe = async (recipeId) => {
+    if (window.confirm('Delete this recipe? The bags it uses will not be deleted.')) {
       try {
         setError(null);
-        if (window.pywebview && window.pywebview.api) {
-          await window.pywebview.api.delete_wiki(wikiId);
-          await loadWikis(); // Refresh list
-        } else {
-          throw new Error('PyWebView API not available');
-        }
-      } catch (error) {
-        console.error('Failed to delete wiki:', error);
-        setError('Failed to delete wiki. Please try again.');
+        await window.pywebview.api.delete_recipe(recipeId);
+        await loadData();
+      } catch (err) {
+        console.error('Failed to delete recipe:', err);
+        setError('Failed to delete recipe.');
       }
     }
   };
 
-  const filteredWikis = wikis.filter(wiki =>
-    wiki.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    (wiki.description && wiki.description.toLowerCase().includes(searchTerm.toLowerCase()))
+  // Bag operations
+  const handleCreateBag = async (data) => {
+    try {
+      setError(null);
+      if (data.is_template) {
+        await window.pywebview.api.create_template_bag(data.name, data.description);
+      } else {
+        await window.pywebview.api.create_bag(data.name, data.description);
+      }
+      await loadData();
+      setShowCreateBag(false);
+    } catch (err) {
+      console.error('Failed to create bag:', err);
+      setError('Failed to create bag.');
+      throw err;
+    }
+  };
+
+  const handleEditTemplateBag = async (bagId) => {
+    try {
+      setError(null);
+      await window.pywebview.api.open_template_bag(bagId);
+    } catch (err) {
+      console.error('Failed to open template bag:', err);
+      setError('Failed to open template bag.');
+    }
+  };
+
+  const handleDeleteBag = async (bagId) => {
+    if (window.confirm('Delete this bag? This will fail if the bag is used by any recipe.')) {
+      try {
+        setError(null);
+        await window.pywebview.api.delete_bag(bagId);
+        await loadData();
+      } catch (err) {
+        console.error('Failed to delete bag:', err);
+        setError(String(err).includes('used by recipe')
+          ? 'Cannot delete: bag is in use by a recipe.'
+          : 'Failed to delete bag.');
+      }
+    }
+  };
+
+  // Filtering
+  const filteredRecipes = recipes.filter(r =>
+    r.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
+    (r.description && r.description.toLowerCase().includes(searchTerm.toLowerCase()))
   );
+
+  const filteredBags = bags.filter(b =>
+    b.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
+    (b.description && b.description.toLowerCase().includes(searchTerm.toLowerCase()))
+  );
+
+  const handleCreateNew = () => {
+    if (activeView === 'recipes') {
+      setShowCreateRecipe(true);
+    } else {
+      setShowCreateBag(true);
+    }
+  };
 
   return (
     <div className="app">
       <Header
-        onCreateNew={() => setShowCreateForm(true)}
+        activeView={activeView}
+        onViewChange={setActiveView}
+        onCreateNew={handleCreateNew}
         onOpenSettings={() => setShowS3Settings(true)}
         searchTerm={searchTerm}
         onSearchChange={setSearchTerm}
@@ -206,23 +260,40 @@ function App() {
         </div>
       )}
 
-      {showCreateForm && (
-        <CreateWikiForm
-          onSubmit={handleCreateWiki}
-          onCancel={() => setShowCreateForm(false)}
-          s3Configured={s3Unlocked}
+      {showCreateRecipe && (
+        <CreateRecipeForm
+          bags={bags}
+          onSubmit={handleCreateRecipe}
+          onCancel={() => setShowCreateRecipe(false)}
         />
       )}
 
-      {showEditModal && editingWiki && (
-        <EditWikiModal
-          wiki={editingWiki}
-          onSave={handleSaveWiki}
-          onCancel={() => {
-            setShowEditModal(false);
-            setEditingWiki(null);
+      {showCreateBag && (
+        <CreateBagForm
+          onSubmit={handleCreateBag}
+          onCancel={() => setShowCreateBag(false)}
+        />
+      )}
+
+      {showEditRecipe && editingRecipe && (
+        <EditRecipeModal
+          recipe={editingRecipe}
+          bags={bags}
+          templateUpdates={templateUpdates[editingRecipe.id] || []}
+          onSave={handleSaveRecipe}
+          onUpdatePinnedVersion={async (recipeId, bagId) => {
+            try {
+              await window.pywebview.api.update_pinned_version(recipeId, bagId);
+              await loadData();
+              checkTemplateUpdates();
+            } catch (err) {
+              console.error('Failed to update pinned version:', err);
+            }
           }}
-          s3Configured={s3Unlocked}
+          onCancel={() => {
+            setShowEditRecipe(false);
+            setEditingRecipe(null);
+          }}
         />
       )}
 
@@ -230,10 +301,10 @@ function App() {
         <S3Settings
           onClose={() => {
             setShowS3Settings(false);
-            loadWikis(); // Refresh to get updated S3 status
+            loadData();
           }}
-          wikis={wikis}
-          onRefreshWikis={loadWikis}
+          recipes={recipes}
+          onRefreshData={loadData}
         />
       )}
 
@@ -244,13 +315,25 @@ function App() {
         />
       )}
 
-      <WikiList
-        wikis={filteredWikis}
-        onOpenWiki={handleOpenWiki}
-        onDeleteWiki={handleDeleteWiki}
-        onEditWiki={handleEditWiki}
-        loading={loading}
-      />
+      {activeView === 'recipes' ? (
+        <RecipeList
+          recipes={filteredRecipes}
+          bags={bags}
+          templateUpdates={templateUpdates}
+          onOpenRecipe={handleOpenRecipe}
+          onDeleteRecipe={handleDeleteRecipe}
+          onEditRecipe={handleEditRecipe}
+          loading={loading}
+        />
+      ) : (
+        <BagList
+          bags={filteredBags}
+          recipes={recipes}
+          onDeleteBag={handleDeleteBag}
+          onEditTemplateBag={handleEditTemplateBag}
+          loading={loading}
+        />
+      )}
 
       <Footer />
     </div>

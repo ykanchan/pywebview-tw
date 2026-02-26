@@ -1,9 +1,11 @@
 """
-Sync Coordinator for S3 Sync
+Sync Coordinator for Bags & Recipes
 
-Orchestrates synchronization between SQLite and S3.
-Driven by TiddlyWiki's syncer - no background thread.
-Handles push/pull operations, conflict detection, and offline queue processing.
+Orchestrates synchronization between SQLite cache and S3 for bag-based storage.
+Each writable bag (private/shared) syncs independently. Template bags are
+reconciled on wiki open only.
+
+Driven by TiddlyWiki's syncer — no background thread.
 """
 
 import json
@@ -11,598 +13,509 @@ import uuid
 from datetime import datetime
 from typing import Optional, Callable
 
-from .s3_sync_manager import (
-    S3SyncManager,
-    S3SyncError,
-    NetworkError,
-    AuthenticationError,
-    ConfigurationError
-)
-from .tiddler_store import TiddlerStore
+from .s3_sync_manager import S3SyncManager, NetworkError, S3SyncError
 
 
-# Tiddlers that change frequently on every device and should skip conflict detection.
-# They still sync, but always use last-write-wins without logging/notifications.
+# Tiddlers that skip conflict detection (last-write-wins unconditionally)
 CONFLICT_SKIP_TITLES = frozenset([
     '$:/StoryList',
 ])
 
 # Binary content types that don't support text diff
 BINARY_CONTENT_TYPES = frozenset([
-    'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml',
+    'image/png', 'image/jpeg', 'image/gif', 'image/svg+xml', 'image/webp',
     'image/bmp', 'image/tiff', 'image/x-icon',
-    'application/pdf',
-    'application/octet-stream',
-    'audio/mpeg', 'audio/wav', 'audio/ogg',
-    'video/mp4', 'video/webm', 'video/ogg',
-    'application/zip', 'application/gzip', 'application/x-tar',
+    'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/webm',
+    'video/mp4', 'video/ogg', 'video/webm',
+    'application/pdf', 'application/zip', 'application/octet-stream',
+    'application/x-font-ttf', 'application/font-woff', 'application/font-woff2',
 ])
 
 
 class SyncCoordinator:
-    """Orchestrates synchronization between SQLite and S3.
-
-    This coordinator is driven by TiddlyWiki's syncer via get_updated_tiddlers().
-    No background thread - sync happens when TiddlyWiki polls for changes.
-    """
+    """Bag-aware sync coordinator between SQLite and S3."""
 
     def __init__(
         self,
-        wiki_id: str,
-        tiddler_store: TiddlerStore,
+        recipe_id: str,
+        tiddler_store,
         s3_manager: S3SyncManager,
-        on_status_change: Optional[Callable] = None,
-        on_error: Optional[Callable] = None,
-        on_notification: Optional[Callable] = None,
-        on_sync_log: Optional[Callable] = None
+        recipe_bags: list[dict] = None,
+        local_only: bool = False,
+        on_status_change: Callable = None,
+        on_error: Callable = None,
+        on_notification: Callable = None,
+        on_sync_log: Callable = None,
     ):
-        """Initialize coordinator for a specific wiki.
-
-        Args:
-            wiki_id: Wiki identifier
-            tiddler_store: TiddlerStore instance for SQLite operations
-            s3_manager: S3SyncManager instance for S3 operations
-            on_status_change: Callback when sync status changes
-            on_error: Callback when errors occur
-            on_notification: Callback when a notification should be shown to user
-            on_sync_log: Callback to log sync events to TiddlyWiki's syncer.logger
         """
-        self.wiki_id = wiki_id
+        Args:
+            recipe_id: Recipe identifier
+            tiddler_store: TiddlerStore instance
+            s3_manager: S3SyncManager instance
+            recipe_bags: List of dicts with bag_id, access, priority
+            local_only: If True, only pull from template/shared bags, never push
+            on_status_change: Callback for sync status updates
+            on_error: Callback for error reporting
+            on_notification: Callback for user notifications
+            on_sync_log: Callback for sync log messages
+        """
+        self.recipe_id = recipe_id
         self.tiddler_store = tiddler_store
         self.s3_manager = s3_manager
-        self.on_status_change = on_status_change
-        self.on_error = on_error
-        self.on_notification = on_notification
-        self.on_sync_log = on_sync_log
+        self.local_only = local_only
 
-        # Status tracking
-        self._online = True
-        self._last_sync: Optional[str] = None
+        # Default to single private bag if no recipe provided
+        self.recipe_bags = recipe_bags or [
+            {"bag_id": recipe_id, "access": "private", "priority": 0}
+        ]
+
+        self._on_status_change = on_status_change
+        self._on_error = on_error
+        self._on_notification = on_notification
+        self._on_sync_log = on_sync_log
+
+        self._online = False
         self._sync_in_progress = False
+        self._last_sync = None
         self._overwrite_log_dirty = False
-        self._restored_titles = []  # titles restored during immediate push (Scenario 4)
-
-        print(f"[SyncCoordinator] Initialized for wiki {wiki_id}")
+        self._restored_titles = []
 
     # =========================================================================
-    # Main Entry Point - Called by get_updated_tiddlers()
+    # Writable Bag Helpers
+    # =========================================================================
+
+    def _get_writable_bags(self) -> list[dict]:
+        """Get bags that this recipe can write to (private + shared)."""
+        return [b for b in self.recipe_bags if b["access"] in ("private", "shared")]
+
+    def _get_template_bags(self) -> list[dict]:
+        """Get template bags in this recipe."""
+        return [b for b in self.recipe_bags if b["access"] == "template"]
+
+    def _get_shared_bags(self) -> list[dict]:
+        """Get shared bags in this recipe."""
+        return [b for b in self.recipe_bags if b["access"] == "shared"]
+
+    # =========================================================================
+    # Main Sync Entry Point
     # =========================================================================
 
     def sync_and_get_changes(self) -> dict:
-        """Perform S3 sync and return sync statistics.
+        """Main sync method called by TiddlyWiki's syncer.
 
-        Called by get_updated_tiddlers() before returning SQLite changes.
-
-        Flow:
-        1. Check connectivity
-        2. Process offline queue (push pending local changes)
-        3. Pull remote changes from S3
+        Syncs each writable bag independently. Template bags are NOT synced here
+        (use reconcile_templates() on wiki open instead).
 
         Returns:
-            dict with sync statistics:
-            {
-                'online': bool,
-                'pushed': int,  # items pushed from offline queue
-                'pulled': int,  # items pulled from S3
-                'conflicts': int,  # conflicts detected
-                'errors': list[str]  # any errors encountered
-            }
+            dict with sync results
         """
         result = {
-            'online': False,
-            'pushed': 0,
-            'pulled': 0,
-            'conflicts': 0,
-            'errors': [],
-            'downloaded_titles': [],
-            'deleted_titles': []
+            "online": False,
+            "pushed": 0,
+            "pulled": 0,
+            "conflicts": 0,
+            "errors": 0,
+            "downloaded_titles": [],
+            "deleted_titles": [],
         }
 
+        if self._sync_in_progress:
+            self._log_sync("S3: Sync already in progress, skipping")
+            return result
+
         self._sync_in_progress = True
-        self._notify_status_change()
 
         try:
-            # Check connectivity
-            self._check_connectivity()
-            result['online'] = self._online
+            # Test connectivity
+            try:
+                self.s3_manager.test_connection()
+                self._online = True
+            except (NetworkError, S3SyncError):
+                self._online = False
+
+            result["online"] = self._online
 
             if not self._online:
                 self._log_sync("S3: Offline - skipping sync")
                 return result
 
-            # Process offline queue first
-            queue_result = self._process_offline_queue()
-            result['pushed'] = queue_result.get('pushed', 0)
-            result['conflicts'] += queue_result.get('conflicts', 0)
-            if queue_result.get('errors'):
-                result['errors'].extend(queue_result['errors'])
+            if self.local_only:
+                # Local-only: pull from template/shared bags only (download-only)
+                for bag in self._get_template_bags() + self._get_shared_bags():
+                    bag_id = bag["bag_id"]
+                    pull_result = self._pull_bag_from_s3(bag_id)
+                    result["pulled"] += pull_result.get("pulled", 0)
+                    result["errors"] += pull_result.get("errors", 0)
+                    result["downloaded_titles"].extend(pull_result.get("downloaded_titles", []))
+                    result["deleted_titles"].extend(pull_result.get("deleted_titles", []))
+            else:
+                # Normal: process offline queue and pull from writable bags
+                queue_result = self._process_offline_queue()
+                result["pushed"] += queue_result.get("pushed", 0)
+                result["errors"] += queue_result.get("errors", 0)
 
-            # Pull remote changes
-            pull_result = self._pull_from_s3()
-            result['pulled'] = pull_result.get('pulled', 0)
-            result['conflicts'] += pull_result.get('conflicts', 0)
-            result['downloaded_titles'] = pull_result.get('downloaded_titles', [])
-            result['deleted_titles'] = pull_result.get('deleted_titles', [])
-            if pull_result.get('errors'):
-                result['errors'].extend(pull_result['errors'])
+                for bag in self._get_writable_bags():
+                    bag_id = bag["bag_id"]
+                    pull_result = self._pull_bag_from_s3(bag_id)
+                    result["pulled"] += pull_result.get("pulled", 0)
+                    result["conflicts"] += pull_result.get("conflicts", 0)
+                    result["errors"] += pull_result.get("errors", 0)
+                    result["downloaded_titles"].extend(pull_result.get("downloaded_titles", []))
+                    result["deleted_titles"].extend(pull_result.get("deleted_titles", []))
 
-            self._last_sync = datetime.utcnow().isoformat() + 'Z'
-
-            # Log summary
-            if result['pushed'] > 0 or result['pulled'] > 0 or result['conflicts'] > 0:
-                self._log_sync(f"S3: Sync complete - pushed:{result['pushed']} pulled:{result['pulled']} conflicts:{result['conflicts']}")
+            self._last_sync = datetime.utcnow().isoformat() + "Z"
+            self._notify_status_change()
 
         except Exception as e:
-            error_msg = f"Sync error: {e}"
-            result['errors'].append(error_msg)
-            self._log_sync(f"S3: {error_msg}")
-            print(f"[SyncCoordinator] {error_msg}")
-            import traceback
-            traceback.print_exc()
+            self._handle_error(f"Sync failed: {e}", alert=True)
+            result["errors"] += 1
 
         finally:
             self._sync_in_progress = False
-            self._notify_status_change()
 
-        # If overwrite log was updated (this cycle or a previous immediate push),
-        # include it so TiddlyWiki picks it up (system tiddlers are filtered by default)
+        # Include overwrite log if updated
         if self._overwrite_log_dirty:
             if '$:/SyncOverwriteLog' not in result['downloaded_titles']:
                 result['downloaded_titles'].append('$:/SyncOverwriteLog')
             self._overwrite_log_dirty = False
 
-        # If tiddlers were restored during immediate push (Scenario 4),
-        # include them so TiddlyWiki picks them up on this sync cycle
+        # Include restored titles
         if self._restored_titles:
-            for restored_title in self._restored_titles:
-                if restored_title not in result['downloaded_titles']:
-                    result['downloaded_titles'].append(restored_title)
+            for title in self._restored_titles:
+                if title not in result['downloaded_titles']:
+                    result['downloaded_titles'].append(title)
             self._restored_titles = []
 
         return result
 
-    def _check_connectivity(self):
-        """Check if we can connect to S3."""
-        try:
-            self.s3_manager.test_connection()
-            if not self._online:
-                print(f"[SyncCoordinator] Back online")
-                self._log_sync("S3: Connection restored")
-                self._online = True
-                self._notify_status_change()
-        except NetworkError:
-            if self._online:
-                print(f"[SyncCoordinator] Offline - network unavailable")
-                self._log_sync("S3: Network unavailable - offline")
-                self._online = False
-                self._notify_status_change()
-        except (AuthenticationError, ConfigurationError) as e:
-            self._handle_error('connectivity', str(e), alert=True)
-            self._online = False
-
     # =========================================================================
-    # Push Operations (SQLite -> S3)
+    # Push Operations
     # =========================================================================
 
-    def queue_push(self, title: str, operation: str, tiddler_data: Optional[str] = None):
-        """Queue a tiddler change for immediate S3 push.
+    def queue_push(self, title: str, operation: str, tiddler_data: str = None, bag_id: str = None):
+        """Queue a tiddler change for push to S3.
 
-        Called by TiddlerStore callbacks when a tiddler is modified.
-        Pushes immediately if online, otherwise queues for later.
+        Routes the write to the correct bag based on recipe rules.
+        Local-only recipes never push to S3.
 
         Args:
             title: Tiddler title
             operation: 'put' or 'delete'
-            tiddler_data: Tiddler JSON data (for 'put' operations)
+            tiddler_data: JSON string for put operations
+            bag_id: Explicit bag ID override (used by move_tiddler)
         """
-        item = {
-            'title': title,
-            'operation': operation,
-            'tiddler_data': tiddler_data,
-            'queued_at': datetime.utcnow().isoformat() + 'Z'
-        }
+        if self.local_only:
+            return
 
-        print(f"[SyncCoordinator] Client change detected: {operation} for: {title}")
-
-        # Skip draft tiddlers — they are temporary and should not be synced
-        if operation == 'put' and tiddler_data:
+        # Skip drafts
+        if tiddler_data:
             try:
-                data = json.loads(tiddler_data)
-                if data.get('draft.title') or data.get('draft.of'):
-                    print(f"[SyncCoordinator] Skipping draft tiddler: {title}")
+                parsed = json.loads(tiddler_data)
+                if parsed.get("draft.title") or parsed.get("draft.of"):
                     return
-            except (json.JSONDecodeError, TypeError):
+            except json.JSONDecodeError:
                 pass
 
-        # Try to push immediately if online
+        # Determine target bag
+        if bag_id is None:
+            bag_id = self.tiddler_store.get_writable_bag_for_tiddler(title)
+        if not bag_id:
+            self._log_sync(f"S3: No writable bag for '{title}', skipping push")
+            return
+
+        item = {
+            "bag_id": bag_id,
+            "title": title,
+            "operation": operation,
+            "tiddler_data": tiddler_data,
+        }
+
         if self._online:
             try:
                 push_result = self._push_single(item)
-                if push_result.get('success'):
-                    print(f"[SyncCoordinator] Immediately pushed to S3: {title}")
+                if push_result.get("success"):
+                    self._log_sync(f"S3: Pushed '{title}' to bag '{bag_id}'")
+                    self._notify_status_change()
                     return
             except NetworkError:
-                print(f"[SyncCoordinator] Push failed (offline), adding to offline queue")
-                self.tiddler_store.add_to_offline_queue(title, operation, tiddler_data)
                 self._online = False
-                self._notify_status_change()
-                return
-            except (AuthenticationError, ConfigurationError) as e:
-                print(f"[SyncCoordinator] Push failed (auth/config): {e}")
-                self._handle_error('immediate_push', str(e), alert=True)
-                return
+                self._log_sync("S3: Went offline during push")
             except S3SyncError as e:
-                print(f"[SyncCoordinator] Push failed (S3 error): {e}, adding to offline queue")
-                self.tiddler_store.add_to_offline_queue(title, operation, tiddler_data)
-                return
-        else:
-            # Offline - add to persistent queue
-            print(f"[SyncCoordinator] Offline - adding to offline queue: {title}")
-            self.tiddler_store.add_to_offline_queue(title, operation, tiddler_data)
+                self._handle_error(f"Push failed for '{title}': {e}")
+
+        # Offline or push failed — queue for later
+        self.tiddler_store.add_to_offline_queue(
+            bag_id, title, operation, tiddler_data
+        )
+        self._log_sync(f"S3: Queued '{title}' for offline push to bag '{bag_id}'")
+        self._notify_status_change()
 
     def _push_single(self, item: dict) -> dict:
-        """Push a single tiddler to S3 with conflict detection.
+        """Push a single tiddler to S3.
 
-        Detects conflicts before uploading:
-        - Scenario 1 & 2: Edit/Create conflict - remote ETag differs from cached
-        - Scenario 4: Remote deleted - delete marker exists on S3
-
-        Args:
-            item: Queue item dict with title, operation, tiddler_data
-
-        Returns:
-            dict with 'success', 'conflict', 'action' keys
+        Handles conflict detection and resolution.
         """
-        title = item['title']
-        operation = item['operation']
-        tiddler_data = item['tiddler_data']
+        bag_id = item["bag_id"]
+        title = item["title"]
+        operation = item["operation"]
+        tiddler_data = item.get("tiddler_data")
+
         title_hash = self.s3_manager.title_to_hash(title)
 
-        result = {'success': False, 'conflict': False, 'action': None}
+        if operation == "put":
+            if not tiddler_data:
+                return {"success": False, "error": "No tiddler data for put"}
 
-        if operation == 'put':
-            skip_conflict = title in CONFLICT_SKIP_TITLES
+            # Get cached ETag for conflict detection
+            cached = self.tiddler_store.get_etag_cache(bag_id, title)
+            cached_remote_etag = cached["remote_etag"] if cached else None
 
-            if not skip_conflict:
-                # Get cached ETag (what we last knew about remote)
-                cached_etag = self.tiddler_store.get_cached_remote_etag(title)
-                print(f"[SyncCoordinator] Push '{title}' - cached_etag={cached_etag}, title_hash={title_hash}")
+            # Get current remote ETag
+            current_remote_etag = None
+            try:
+                current_remote_etag = self.s3_manager.get_object_etag(bag_id, title_hash)
+            except S3SyncError:
+                pass
 
-                # Scenario 2: Remote was deleted, but we have local changes — local wins
-                if self.s3_manager.has_delete_marker(self.wiki_id, title_hash):
-                    # Re-upload local version (un-delete on S3)
-                    new_etag = self.s3_manager.upload_tiddler(
-                        self.wiki_id, title, tiddler_data
+            # Scenario 2: Remote deleted, local modified → re-upload (local wins)
+            if current_remote_etag is None and cached_remote_etag is not None:
+                try:
+                    has_marker = self.s3_manager.has_delete_marker(bag_id, title_hash)
+                    if has_marker:
+                        self._log_sync(f"S3: Remote deleted '{title}', re-uploading (local wins)")
+                        self._handle_overwrite(bag_id, title, tiddler_data)
+                        return {"success": True, "scenario": "reupload"}
+                except S3SyncError:
+                    pass
+
+            # Scenario 1 & 3: Edit/create conflict → local wins
+            if current_remote_etag and current_remote_etag != cached_remote_etag:
+                if title not in CONFLICT_SKIP_TITLES:
+                    self._log_sync(
+                        f"S3: Conflict detected for '{title}' in bag '{bag_id}' "
+                        f"(cached={cached_remote_etag}, remote={current_remote_etag}). Local wins."
+                    )
+                self._handle_overwrite(bag_id, title, tiddler_data)
+                return {"success": True, "scenario": "overwrite"}
+
+            # Normal push — no conflict
+            etag = self.s3_manager.upload_tiddler(bag_id, title, tiddler_data)
+
+            self.tiddler_store.update_etag_cache(
+                bag_id, title,
+                local_etag=etag, remote_etag=etag,
+                sync_status="synced",
+            )
+            return {"success": True, "etag": etag}
+
+        elif operation == "delete":
+            # Scenario 4: Local deleted, remote modified → restore remote
+            cached = self.tiddler_store.get_etag_cache(bag_id, title)
+            cached_remote_etag = cached["remote_etag"] if cached else None
+
+            current_remote_etag = None
+            try:
+                current_remote_etag = self.s3_manager.get_object_etag(bag_id, title_hash)
+            except S3SyncError:
+                pass
+
+            if (current_remote_etag and cached_remote_etag
+                    and current_remote_etag != cached_remote_etag
+                    and title not in CONFLICT_SKIP_TITLES):
+                # Remote was modified — restore remote version
+                self._log_sync(
+                    f"S3: Delete conflict for '{title}' — remote modified. Restoring remote."
+                )
+                remote = self.s3_manager.download_tiddler(bag_id, title_hash)
+                if remote:
+                    self.tiddler_store.put_tiddler(
+                        title, remote["tiddler_json"], source="s3", bag_id=bag_id
                     )
                     self.tiddler_store.update_etag_cache(
-                        title, local_etag=new_etag, remote_etag=new_etag, sync_status='synced'
+                        bag_id, title,
+                        remote_etag=remote["etag"],
+                        sync_status="synced",
                     )
-
-                    print(f"[SyncCoordinator] Re-upload '{title}' - new_etag={new_etag}")
-                    self._log_sync(f"S3: OVERWRITE '{title}' - re-uploaded (was deleted remotely)")
-                    self._log_overwrite(title, "Local version re-uploaded over remote deletion")
+                    self._restored_titles.append(title)
                     self._notify_user(
-                        title, 'overwrite',
-                        f"'{title}' was deleted on another device — your version was re-uploaded"
+                        f"Restored '{title}'",
+                        "info",
+                        f"Remote version was modified. Restored from S3.",
                     )
-                    print(f"[SyncCoordinator] Re-uploaded over remote deletion: {title}")
-                    result['success'] = True
-                    result['action'] = 'OVERWRITE'
-                    return result
+                return {"success": True, "scenario": "restored"}
 
-                # Scenario 1 & 3: Edit/Create conflict — local wins
-                current_remote_etag = self.s3_manager.get_object_etag(self.wiki_id, title_hash)
+            # Normal delete
+            self.s3_manager.delete_tiddler(bag_id, title_hash)
 
-                print(f"[SyncCoordinator] Push '{title}' - remote_etag={current_remote_etag}")
+            self.tiddler_store.delete_etag_cache(bag_id, title)
+            return {"success": True}
 
-                # Overwrite if:
-                # - Remote exists AND cached etag differs (remote changed since last sync)
-                # - Remote exists but we have NO cached etag (create conflict — both sides created it)
-                if current_remote_etag and (not cached_etag or current_remote_etag != cached_etag):
-                    # Remote changed since we last synced — overwrite with local version
-                    self._handle_overwrite(title, tiddler_data)
-                    result['success'] = True
-                    result['action'] = 'OVERWRITE'
-                    return result
+        return {"success": False, "error": f"Unknown operation: {operation}"}
 
-            # No conflict (or conflict skipped) - normal upload
-            new_etag = self.s3_manager.upload_tiddler(
-                self.wiki_id, title, tiddler_data
-            )
+    def _handle_overwrite(self, bag_id: str, title: str, tiddler_json: str):
+        """Handle conflict by uploading local version (local wins)."""
+        etag = self.s3_manager.upload_tiddler(bag_id, title, tiddler_json)
 
-            # Update ETag cache
-            self.tiddler_store.update_etag_cache(
-                title, local_etag=new_etag, remote_etag=new_etag, sync_status='synced'
-            )
-
-            # Log the upload
-            self._log_sync(f"S3: UPLOAD '{title}'")
-            print(f"[SyncCoordinator] Pushed to S3: {title} - new_etag={new_etag}")
-            result['success'] = True
-            result['action'] = 'UPLOAD'
-
-        elif operation == 'delete':
-            # Scenario 4: Check if remote was modified since last sync before deleting
-            cached_etag = self.tiddler_store.get_cached_remote_etag(title)
-            if cached_etag and title not in CONFLICT_SKIP_TITLES:
-                current_remote_etag = self.s3_manager.get_object_etag(self.wiki_id, title_hash)
-                if current_remote_etag and current_remote_etag != cached_etag:
-                    # Remote was modified — remote wins, restore locally instead of deleting
-                    print(f"[SyncCoordinator] Scenario 4: '{title}' deleted locally but remote modified (cached={cached_etag}, remote={current_remote_etag})")
-                    download_result = self.s3_manager.download_tiddler(self.wiki_id, title_hash)
-                    if download_result and download_result.get('tiddler_json'):
-                        self.tiddler_store.put_tiddler(
-                            title, download_result['tiddler_json'], source='s3'
-                        )
-                        self.tiddler_store.update_etag_cache(
-                            title,
-                            remote_etag=download_result['etag'],
-                            sync_status='synced'
-                        )
-                        self._log_sync(f"S3: RESTORED '{title}' (deleted locally, modified remotely)")
-                        self._log_overwrite(title, "Remote version restored over local deletion")
-                        self._notify_user(
-                            title, 'overwrite',
-                            f"'{title}' was deleted locally but modified on another device — restored"
-                        )
-                        self._restored_titles.append(title)
-                        print(f"[SyncCoordinator] Restored (remote wins): {title}")
-                        result['success'] = True
-                        result['action'] = 'RESTORED'
-                        return result
-
-            # No remote modification — proceed with delete
-            self.s3_manager.delete_tiddler(self.wiki_id, title_hash)
-            self.tiddler_store.delete_etag_cache(title)
-
-            # Log the deletion
-            self._log_sync(f"S3: DELETE '{title}'")
-            print(f"[SyncCoordinator] Deleted from S3: {title}")
-            result['success'] = True
-            result['action'] = 'DELETE'
-
-        self._last_sync = datetime.utcnow().isoformat() + 'Z'
-        return result
-
-    def _handle_overwrite(self, title: str, local_tiddler_json: str):
-        """Handle edit/create overwrite (Scenario 1 & 3) — local wins.
-
-        Last-write-wins: upload local version over remote changes.
-        S3 versioning preserves the overwritten remote version.
-
-        Args:
-            title: Tiddler title
-            local_tiddler_json: Local version as JSON string
-        """
-        # Upload local version (overwrites remote)
-        new_etag = self.s3_manager.upload_tiddler(
-            self.wiki_id, title, local_tiddler_json
-        )
-
-        # Update ETag cache
         self.tiddler_store.update_etag_cache(
-            title, local_etag=new_etag, remote_etag=new_etag, sync_status='synced'
+            bag_id, title,
+            local_etag=etag, remote_etag=etag,
+            sync_status="synced",
         )
 
-        # Log and notify
-        self._log_sync(f"S3: OVERWRITE '{title}' - local version overwrote remote changes")
-        self._log_overwrite(title, "Local version overwrote remote changes")
-        self._notify_user(
-            title, 'overwrite',
-            f"'{title}' had remote changes — your local version was kept"
-        )
-        print(f"[SyncCoordinator] Overwrite (local wins): {title}")
+        self._log_overwrite(title, f"Local version uploaded to bag '{bag_id}'")
+        print(f"[SyncCoordinator] Overwrite (local wins): {title} in bag '{bag_id}'")
 
     def _log_overwrite(self, title: str, event: str):
-        """Append an entry to the local-only $:/SyncOverwriteLog tiddler.
-
-        Args:
-            title: Tiddler that was overwritten
-            event: Human-readable description of what happened
-        """
+        """Append an entry to the local-only $:/SyncOverwriteLog tiddler."""
         history_title = '$:/SyncOverwriteLog'
         timestamp = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')
 
-        # Build new entry in wikitext
-        new_entry = f"| [[{title}]] | {event} | {timestamp} |\n"
+        new_entry = f"* ''{timestamp}'': {title} — {event}\n"
 
-        # Get existing content or start with header
         existing = self.tiddler_store.get_tiddler(history_title)
         if existing:
-            existing_data = json.loads(existing)
-            existing_text = existing_data.get('text', '')
+            try:
+                parsed = json.loads(existing)
+                current_text = parsed.get("text", "")
+            except json.JSONDecodeError:
+                current_text = ""
         else:
-            existing_text = '|!Tiddler|!Event|!Time|\n'
+            current_text = ""
 
-        # Append new entry
-        updated_text = existing_text + new_entry
-
-        history_tiddler = {
-            'title': history_title,
-            'text': updated_text,
-            'type': 'text/vnd.tiddlywiki',
-        }
-        history_json = json.dumps(history_tiddler)
+        history_json = json.dumps({
+            "title": history_title,
+            "text": new_entry + current_text,
+            "type": "text/vnd.tiddlywiki",
+            "modified": datetime.utcnow().strftime('%Y%m%d%H%M%S') + '000',
+        })
 
         # Store locally only (source='conflict' prevents S3 sync)
-        self.tiddler_store.put_tiddler(history_title, history_json, source='conflict')
+        private_bag = self.tiddler_store._get_private_bag_id() or self.recipe_id
+        self.tiddler_store.put_tiddler(history_title, history_json, source='conflict', bag_id=private_bag)
         self._overwrite_log_dirty = True
         print(f"[SyncCoordinator] Logged overwrite to $:/SyncOverwriteLog: {title}")
 
     # =========================================================================
-    # Pull Operations (S3 -> SQLite)
+    # Pull Operations (S3 → SQLite)
     # =========================================================================
 
-    def _pull_from_s3(self) -> dict:
-        """Check S3 for remote changes and download them.
-
-        Returns:
-            dict with 'pulled', 'conflicts', 'errors' counts
-        """
-        result = {'pulled': 0, 'conflicts': 0, 'errors': [], 'downloaded_titles': [], 'deleted_titles': []}
+    def _pull_bag_from_s3(self, bag_id: str) -> dict:
+        """Pull changes for a single bag from S3."""
+        result = {
+            "pulled": 0,
+            "conflicts": 0,
+            "errors": 0,
+            "downloaded_titles": [],
+            "deleted_titles": [],
+        }
 
         try:
-            # Get all remote ETags
-            remote_etags = self.s3_manager.list_objects_with_etags(self.wiki_id)
+            # Get remote ETags
+            remote_etags = self.s3_manager.list_objects_with_etags(bag_id)
 
             # Get cached ETags
-            cached_etags = self.tiddler_store.get_all_etag_cache()
+            cached_etags = self.tiddler_store.get_all_etag_cache(bag_id)
 
             # Find changes
-            to_download = []
-            to_delete_local = []
+            to_download = []  # title_hashes to download
+            to_delete_local = []  # title_hashes to delete locally
 
-            # Check for new or modified remote tiddlers
             for title_hash, remote_etag in remote_etags.items():
                 cached = cached_etags.get(title_hash)
-
                 if not cached:
-                    # New tiddler from remote (never seen before)
-                    to_download.append({'title_hash': title_hash, 'is_new': True})
-                elif cached.get('remote_etag') != remote_etag:
-                    # Remote changed (tiddler we've seen before was modified)
-                    to_download.append({'title_hash': title_hash, 'is_new': False})
+                    # New tiddler
+                    to_download.append({"title_hash": title_hash, "is_new": True})
+                elif cached["remote_etag"] != remote_etag:
+                    # Modified tiddler
+                    to_download.append({"title_hash": title_hash, "is_new": False})
 
-            # Check for tiddlers deleted from remote
             for title_hash, cached in cached_etags.items():
                 if title_hash not in remote_etags:
-                    to_delete_local.append(cached['title'])
+                    # Deleted remotely
+                    to_delete_local.append({"title_hash": title_hash, "title": cached["title"]})
 
             # Apply changes
-            apply_result = self._apply_remote_changes(to_download, to_delete_local, remote_etags)
-            result['pulled'] = apply_result.get('downloaded', 0) + apply_result.get('deleted', 0)
-            result['conflicts'] = apply_result.get('conflicts', 0)
-            result['downloaded_titles'] = apply_result.get('downloaded_titles', [])
-            result['deleted_titles'] = apply_result.get('deleted_titles', [])
-            if apply_result.get('errors'):
-                result['errors'].extend(apply_result['errors'])
+            result = self._apply_remote_changes(bag_id, to_download, to_delete_local, remote_etags)
 
+        except NetworkError:
+            self._online = False
+            self._log_sync(f"S3: Went offline during pull from bag '{bag_id}'")
         except S3SyncError as e:
-            error_msg = f"S3 pull error: {e}"
-            result['errors'].append(error_msg)
-            print(f"[SyncCoordinator] {error_msg}")
+            self._handle_error(f"Pull failed for bag '{bag_id}': {e}")
+            result["errors"] += 1
 
         return result
 
     def _apply_remote_changes(
-        self,
-        to_download: list[dict],
-        to_delete_local: list[str],
-        remote_etags: dict
+        self, bag_id: str, to_download: list, to_delete_local: list, remote_etags: dict
     ) -> dict:
-        """Apply remote changes to SQLite.
+        """Apply remote changes to local SQLite cache."""
+        result = {
+            "pulled": 0,
+            "conflicts": 0,
+            "errors": 0,
+            "downloaded_titles": [],
+            "deleted_titles": [],
+        }
 
-        Handles:
-        - New tiddlers from remote → download and log as DOWNLOAD
-        - Modified remote tiddlers → download and log as DOWNLOAD
-        - Scenario 3: Remote exists, we had ETag cache, but not locally → restore + log
-
-        Args:
-            to_download: List of dicts with 'title_hash' and 'is_new' keys
-            to_delete_local: List of titles to delete locally
-            remote_etags: Remote ETag mapping
-
-        Returns:
-            dict with 'downloaded', 'deleted', 'conflicts', 'errors' counts
-        """
-        result = {'downloaded': 0, 'deleted': 0, 'conflicts': 0, 'errors': [], 'downloaded_titles': [], 'deleted_titles': []}
-
-        # Download changed tiddlers
+        # Download new/modified tiddlers
         for item in to_download:
-            title_hash = item['title_hash']
-            is_new_from_remote = item['is_new']
-
             try:
-                download_result = self.s3_manager.download_tiddler(self.wiki_id, title_hash)
-                if download_result:
-                    tiddler_data = download_result['tiddler_data']
-                    title = tiddler_data.get('title')
+                tiddler = self.s3_manager.download_tiddler(bag_id, item["title_hash"])
+                if not tiddler:
+                    continue
 
-                    if title:
-                        # Check if tiddler exists locally
-                        existing = self.tiddler_store.get_tiddler(title)
+                tiddler_data = tiddler["tiddler_data"]
+                title = tiddler_data.get("title", "")
+                if not title:
+                    continue
 
-                        # Determine the action type:
-                        # - is_new_from_remote=True: Never seen this tiddler before → DOWNLOAD (new)
-                        # - is_new_from_remote=False + existing=None: Had cache, but tiddler gone → RESTORED
-                        # - is_new_from_remote=False + existing!=None: Normal remote update → DOWNLOAD
-                        if is_new_from_remote:
-                            action = 'DOWNLOAD'
-                            log_message = f"S3: DOWNLOAD '{title}' (new from remote)"
-                        elif existing is None:
-                            # Scenario 4: deleted locally, modified remotely — remote wins (restore)
-                            action = 'RESTORED'
-                            log_message = f"S3: RESTORED '{title}' (deleted locally, modified remotely)"
-                            self._log_overwrite(title, "Remote version restored over local deletion")
-                            self._notify_user(
-                                title, 'overwrite',
-                                f"'{title}' was deleted locally but modified on another device — restored"
+                # Check for local modifications (conflict detection)
+                existing = self.tiddler_store.get_tiddler(title, bag_id=bag_id)
+                if existing and not item["is_new"]:
+                    cached = self.tiddler_store.get_etag_cache(bag_id, title)
+                    if cached and cached.get("local_etag") and cached["local_etag"] != cached.get("remote_etag"):
+                        # Local was modified too — but remote wins on pull
+                        if title not in CONFLICT_SKIP_TITLES:
+                            self._log_sync(
+                                f"S3: Pull conflict for '{title}' in bag '{bag_id}' — remote wins"
                             )
-                            print(f"[SyncCoordinator] Restored (remote wins): {title}")
-                        else:
-                            action = 'DOWNLOAD'
-                            log_message = f"S3: DOWNLOAD '{title}' (remote update)"
+                            result["conflicts"] += 1
 
-                        # Store the remote version
-                        self.tiddler_store.put_tiddler(
-                            title, download_result['tiddler_json'], source='s3'
-                        )
-                        self.tiddler_store.update_etag_cache(
-                            title,
-                            remote_etag=download_result['etag'],
-                            sync_status='synced'
-                        )
-
-                        # Log the action
-                        self._log_sync(log_message)
-                        print(f"[SyncCoordinator] {action}: {title}")
-                        result['downloaded'] += 1
-                        result['downloaded_titles'].append(title)
-
-            except S3SyncError as e:
-                error_msg = f"Error downloading {title_hash}: {e}"
-                result['errors'].append(error_msg)
-                print(f"[SyncCoordinator] {error_msg}")
-
-        # Handle deleted tiddlers (remote deleted, need to delete locally)
-        for title in to_delete_local:
-            # Check if tiddler has version history before deleting
-            try:
-                title_hash = self.s3_manager.title_to_hash(title)
-                versions = self.s3_manager.get_tiddler_versions(
-                    self.wiki_id, title_hash, limit=10
+                self.tiddler_store.put_tiddler(
+                    title, tiddler["tiddler_json"], source="s3", bag_id=bag_id
+                )
+                self.tiddler_store.update_etag_cache(
+                    bag_id, title,
+                    remote_etag=tiddler["etag"],
+                    sync_status="synced",
                 )
 
-                # Filter out delete markers to count real versions
-                real_versions = [v for v in versions if not v['is_delete_marker']]
+                result["downloaded_titles"].append(title)
+                result["pulled"] += 1
+
+                action = "NEW" if item["is_new"] else "UPDATED"
+                self._log_sync(f"S3: {action} '{title}' from bag '{bag_id}'")
+
+            except S3SyncError as e:
+                self._handle_error(f"Download failed for {item['title_hash']}: {e}")
+                result["errors"] += 1
+
+        # Handle remote deletions
+        for item in to_delete_local:
+            title = item["title"]
+            title_hash = item["title_hash"]
+
+            try:
+                # Check for version history (phantom tiddler support)
+                versions = self.s3_manager.get_tiddler_versions(bag_id, title_hash, limit=5)
+                real_versions = [v for v in versions if not v["is_delete_marker"]]
 
                 if real_versions:
-                    # Tiddler has version history - create phantom tiddler
+                    # Has version history — create phantom tiddler
                     phantom_title = f"$:/DeletedTiddlers/{title}"
-
-                    # Get latest delete marker timestamp if available
-                    delete_markers = [v for v in versions if v['is_delete_marker']]
-                    deleted_at = delete_markers[0]['last_modified'] if delete_markers else datetime.utcnow().isoformat() + 'Z'
+                    delete_markers = [v for v in versions if v["is_delete_marker"]]
+                    deleted_at = delete_markers[0]["last_modified"] if delete_markers else datetime.utcnow().isoformat()
 
                     phantom_data = {
                         "title": phantom_title,
@@ -613,26 +526,161 @@ class SyncCoordinator:
                         "text": f"This tiddler was deleted but has {len(real_versions)} version(s) in S3 history.\n\nYou can restore a previous version using the version history interface.",
                         "type": "text/vnd.tiddlywiki"
                     }
-                    phantom_json = json.dumps(phantom_data)
 
-                    # Store phantom (source='s3' to prevent sync)
-                    self.tiddler_store.put_tiddler(phantom_title, phantom_json, source='s3')
-                    print(f"[SyncCoordinator] Created phantom tiddler for deleted: {title} ({len(real_versions)} versions)")
-                else:
-                    print(f"[SyncCoordinator] Tiddler {title} has no version history, skipping phantom creation")
+                    private_bag = self.tiddler_store._get_private_bag_id() or self.recipe_id
+                    self.tiddler_store.put_tiddler(
+                        phantom_title, json.dumps(phantom_data),
+                        source="s3", bag_id=private_bag
+                    )
 
-            except Exception as e:
-                print(f"[SyncCoordinator] Error checking version history for {title}: {e}")
+                # Delete the actual tiddler
+                self.tiddler_store.delete_tiddler(title, source="s3", bag_id=bag_id)
+                self.tiddler_store.delete_etag_cache(bag_id, title)
 
-            # Delete the original tiddler
-            self.tiddler_store.delete_tiddler(title, source='s3')
-            self.tiddler_store.delete_etag_cache(title)
+                result["deleted_titles"].append(title)
+                self._log_sync(f"S3: Deleted '{title}' from bag '{bag_id}'")
 
-            # Log the remote deletion
-            self._log_sync(f"S3: DELETE_REMOTE '{title}' (removed from S3)")
-            print(f"[SyncCoordinator] Deleted locally (removed from S3): {title}")
-            result['deleted'] += 1
-            result['deleted_titles'].append(title)
+            except S3SyncError as e:
+                self._handle_error(f"Delete handling failed for '{title}': {e}")
+                result["errors"] += 1
+
+        return result
+
+    # =========================================================================
+    # Template Reconciliation (called on wiki open)
+    # =========================================================================
+
+    def reconcile_templates(self) -> dict:
+        """Check template bags for changes and update local cache.
+
+        Called on wiki open (poll-on-open pattern). For each template bag:
+        - Query S3 for current state
+        - Compare against local cache
+        - Download new/changed tiddlers
+        - Remove tiddlers deleted from template
+
+        Returns:
+            dict with reconciliation stats
+        """
+        result = {
+            "updated": 0,
+            "deleted": 0,
+            "drifted_overrides": [],
+        }
+
+        template_bags = self._get_template_bags()
+        if not template_bags:
+            return result
+
+        for bag in template_bags:
+            bag_id = bag["bag_id"]
+            pinned_version = bag.get("pinned_version")
+
+            # Version-aware fast path: check S3 metadata version before full reconcile
+            if pinned_version is not None:
+                try:
+                    remote_meta = self.s3_manager.download_bag_metadata(bag_id)
+                    if remote_meta:
+                        remote_version = remote_meta.get("content_version", 1)
+                        if remote_version <= pinned_version:
+                            self._log_sync(
+                                f"S3: Template bag '{bag_id}' at pinned v{pinned_version}, "
+                                f"remote v{remote_version} — skipping reconciliation"
+                            )
+                            continue
+                        self._log_sync(
+                            f"S3: Template bag '{bag_id}' has update: "
+                            f"pinned v{pinned_version} → remote v{remote_version}"
+                        )
+                except (NetworkError, S3SyncError):
+                    pass  # Fall through to full reconcile
+
+            self._log_sync(f"S3: Reconciling template bag '{bag_id}'")
+
+            try:
+                bag_result = self._reconcile_single_bag(bag_id)
+                result["updated"] += bag_result.get("updated", 0)
+                result["deleted"] += bag_result.get("deleted", 0)
+                result["drifted_overrides"].extend(bag_result.get("drifted_overrides", []))
+            except (NetworkError, S3SyncError) as e:
+                self._handle_error(f"Template reconciliation failed for bag '{bag_id}': {e}")
+
+        if result["updated"] or result["deleted"]:
+            self._log_sync(
+                f"S3: Template reconciliation complete — "
+                f"{result['updated']} updated, {result['deleted']} deleted"
+            )
+
+        if result["drifted_overrides"]:
+            self._notify_user(
+                "Template updates detected",
+                "info",
+                f"{len(result['drifted_overrides'])} template tiddler(s) changed "
+                f"that you have local overrides for: {', '.join(result['drifted_overrides'][:5])}"
+            )
+
+        return result
+
+    def _reconcile_single_bag(self, bag_id: str) -> dict:
+        """Reconcile a single template bag against S3."""
+        result = {"updated": 0, "deleted": 0, "drifted_overrides": []}
+
+        # Get remote state
+        remote_etags = self.s3_manager.list_objects_with_etags(bag_id)
+
+        # Get local cache state
+        cached_etags = self.tiddler_store.get_all_etag_cache(bag_id)
+
+        # Find new/modified tiddlers
+        to_download = []
+        for title_hash, remote_etag in remote_etags.items():
+            cached = cached_etags.get(title_hash)
+            if not cached or cached["remote_etag"] != remote_etag:
+                to_download.append(title_hash)
+
+        # Find deleted tiddlers
+        to_delete = []
+        for title_hash, cached in cached_etags.items():
+            if title_hash not in remote_etags:
+                to_delete.append(cached["title"])
+
+        # Download new/changed
+        for title_hash in to_download:
+            try:
+                tiddler = self.s3_manager.download_tiddler(bag_id, title_hash)
+                if not tiddler:
+                    continue
+
+                title = tiddler["tiddler_data"].get("title", "")
+                if not title:
+                    continue
+
+                self.tiddler_store.put_tiddler(
+                    title, tiddler["tiddler_json"], source="s3", bag_id=bag_id
+                )
+                self.tiddler_store.update_etag_cache(
+                    bag_id, title,
+                    remote_etag=tiddler["etag"],
+                    sync_status="synced",
+                )
+                result["updated"] += 1
+
+                # Check if user has an override for this tiddler
+                if self.tiddler_store.is_override(title):
+                    result["drifted_overrides"].append(title)
+
+            except S3SyncError as e:
+                self._handle_error(f"Template download failed for {title_hash}: {e}")
+
+        # Remove deleted tiddlers from local cache
+        for title in to_delete:
+            self.tiddler_store.delete_tiddler(title, source="s3", bag_id=bag_id)
+            self.tiddler_store.delete_etag_cache(bag_id, title)
+            result["deleted"] += 1
+
+            # If user had an override, it becomes a regular local tiddler
+            # (no action needed — the override in private bag persists,
+            #  but it no longer shadows anything)
 
         return result
 
@@ -641,215 +689,192 @@ class SyncCoordinator:
     # =========================================================================
 
     def _process_offline_queue(self) -> dict:
-        """Process queued changes from offline period.
-
-        Returns:
-            dict with 'pushed', 'conflicts', 'errors' counts
-        """
-        result = {'pushed': 0, 'conflicts': 0, 'errors': []}
+        """Process pending offline queue items."""
+        result = {"pushed": 0, "errors": 0}
 
         queue = self.tiddler_store.get_offline_queue()
-
         if not queue:
             return result
 
-        print(f"[SyncCoordinator] Processing {len(queue)} offline queue items")
-        self._log_sync(f"S3: Processing {len(queue)} queued changes")
+        self._log_sync(f"S3: Processing {len(queue)} offline queue items")
 
         for item in queue:
-            try:
-                push_result = self._push_single({
-                    'title': item['title'],
-                    'operation': item['operation'],
-                    'tiddler_data': item['tiddler_data']
-                })
-
-                if push_result.get('success'):
-                    result['pushed'] += 1
-                if push_result.get('conflict'):
-                    result['conflicts'] += 1
-
-                # Remove from queue on success (even conflicts are "processed")
-                self.tiddler_store.remove_from_offline_queue(item['id'])
-
-            except NetworkError:
-                print(f"[SyncCoordinator] Still offline, stopping queue processing")
-                self._online = False
+            if not self._online:
                 break
 
+            try:
+                push_result = self._push_single(item)
+                if push_result.get("success"):
+                    self.tiddler_store.remove_from_offline_queue(item["id"])
+                    result["pushed"] += 1
+                else:
+                    error = push_result.get("error", "Unknown error")
+                    self.tiddler_store.update_offline_queue_error(item["id"], error)
+                    result["errors"] += 1
+
+            except NetworkError:
+                self._online = False
+                self._log_sync("S3: Went offline during queue processing")
+                break
             except S3SyncError as e:
-                # Update error info
-                self.tiddler_store.update_offline_queue_error(item['id'], str(e))
-                error_msg = f"Queue item failed: {item['title']} - {e}"
-                result['errors'].append(error_msg)
-                print(f"[SyncCoordinator] {error_msg}")
+                self.tiddler_store.update_offline_queue_error(item["id"], str(e))
+                result["errors"] += 1
 
         return result
 
     # =========================================================================
-    # Status and Error Handling
+    # Initial Sync
+    # =========================================================================
+
+    def flush_unsynced_to_s3(self) -> dict:
+        """Push all local tiddlers that have no remote ETag to S3.
+
+        Called when a recipe transitions from local_only=True to local_only=False.
+        Only operates on writable bags (private, shared). Idempotent — tiddlers
+        already in S3 have a cached remote_etag and are skipped.
+        """
+        result = {"pushed": 0, "skipped": 0, "errors": 0}
+        writable_accesses = {"private", "shared"}
+
+        for bag in self.recipe_bags:
+            if bag.get("access") not in writable_accesses:
+                continue
+            bag_id = bag["bag_id"]
+            tiddlers = self.tiddler_store.get_bag_tiddlers(bag_id)
+            self._log_sync(
+                f"S3: Flushing {len(tiddlers)} local tiddlers from bag '{bag_id}' to S3"
+            )
+
+            for tiddler_data in tiddlers:
+                title = tiddler_data.get("title", "")
+                if not title:
+                    result["skipped"] += 1
+                    continue
+
+                cached = self.tiddler_store.get_etag_cache(bag_id, title)
+                if cached and cached.get("remote_etag"):
+                    result["skipped"] += 1
+                    continue
+
+                try:
+                    tiddler_json = json.dumps(tiddler_data)
+                    etag = self.s3_manager.upload_tiddler(bag_id, title, tiddler_json)
+                    self.tiddler_store.update_etag_cache(
+                        bag_id, title,
+                        local_etag=etag,
+                        remote_etag=etag,
+                        sync_status="synced",
+                    )
+                    result["pushed"] += 1
+                    self._log_sync(f"S3: Flushed '{title}' → bag '{bag_id}'")
+                except Exception as e:
+                    self._handle_error(f"Flush failed for '{title}' in bag '{bag_id}': {e}")
+                    result["errors"] += 1
+
+        return result
+
+    def initial_sync_from_s3(self) -> dict:
+        """Download all tiddlers for all bags in the recipe.
+
+        Called when opening a recipe for the first time or rebuilding cache.
+        """
+        result = {"downloaded": 0, "bags_synced": 0, "errors": 0}
+
+        for bag in self.recipe_bags:
+            bag_id = bag["bag_id"]
+            self._log_sync(f"S3: Initial sync for bag '{bag_id}'")
+
+            try:
+                remote_etags = self.s3_manager.list_objects_with_etags(bag_id)
+                title_hashes = list(remote_etags.keys())
+
+                tiddlers = self.s3_manager.batch_download_tiddlers(bag_id, title_hashes)
+
+                for tiddler in tiddlers:
+                    title = tiddler["tiddler_data"].get("title", "")
+                    if not title:
+                        continue
+
+                    self.tiddler_store.put_tiddler(
+                        title, tiddler["tiddler_json"], source="initial", bag_id=bag_id
+                    )
+                    self.tiddler_store.update_etag_cache(
+                        bag_id, title,
+                        remote_etag=tiddler["etag"],
+                        sync_status="synced",
+                    )
+                    result["downloaded"] += 1
+
+                result["bags_synced"] += 1
+                self._log_sync(
+                    f"S3: Downloaded {len(tiddlers)} tiddlers from bag '{bag_id}'"
+                )
+
+            except (NetworkError, S3SyncError) as e:
+                self._handle_error(f"Initial sync failed for bag '{bag_id}': {e}")
+                result["errors"] += 1
+
+        return result
+
+    # =========================================================================
+    # Status & Notifications
     # =========================================================================
 
     def get_sync_status(self) -> dict:
-        """Get current sync status for UI display.
-
-        Returns:
-            dict with sync status information
-        """
+        """Get current sync status for UI."""
         return {
-            "wiki_id": self.wiki_id,
+            "recipe_id": self.recipe_id,
             "enabled": True,
+            "local_only": self.local_only,
             "online": self._online,
             "syncing": self._sync_in_progress,
             "last_sync": self._last_sync,
-            "pending_push": self.tiddler_store.get_offline_queue_count()
+            "pending_push": 0 if self.local_only else self.tiddler_store.get_offline_queue_count(),
         }
 
+    def force_sync(self) -> dict:
+        """Manually trigger a full sync."""
+        return self.sync_and_get_changes()
+
+    def is_online(self) -> bool:
+        return self._online
+
     def _notify_status_change(self):
-        """Notify status change callback."""
-        if self.on_status_change:
+        """Notify listeners of sync status change."""
+        if self._on_status_change:
             try:
-                self.on_status_change(self.get_sync_status())
+                self._on_status_change(self.get_sync_status())
             except Exception as e:
                 print(f"[SyncCoordinator] Status callback error: {e}")
 
-    def _handle_error(self, operation: str, message: str, alert: bool = False):
-        """Handle sync errors.
-
-        Args:
-            operation: What operation failed
-            message: Error message
-            alert: Whether to show alert to user
-        """
-        print(f"[SyncCoordinator] Error in {operation}: {message}")
-        self._log_sync(f"S3: ERROR in {operation}: {message}")
-
-        if self.on_error:
+    def _handle_error(self, message: str, alert: bool = False):
+        """Log error and optionally notify user."""
+        print(f"[SyncCoordinator] ERROR: {message}")
+        if self._on_error:
             try:
-                self.on_error({
-                    "operation": operation,
-                    "message": message,
-                    "alert": alert,
-                    "timestamp": datetime.utcnow().isoformat() + 'Z'
-                })
+                self._on_error({"message": message, "alert": alert})
             except Exception as e:
                 print(f"[SyncCoordinator] Error callback error: {e}")
 
-    def is_online(self) -> bool:
-        """Check if currently online.
-
-        Returns:
-            bool: True if online
-        """
-        return self._online
-
-    def force_sync(self) -> dict:
-        """Force an immediate sync (called manually by user).
-
-        Processes offline queue and polls S3 for remote changes.
-
-        Returns:
-            dict with sync statistics
-        """
-        return self.sync_and_get_changes()
-
-    def initial_sync_from_s3(self):
-        """Perform initial sync of all tiddlers from S3.
-
-        Called when wiki is first opened with S3 sync enabled.
-        Downloads all tiddlers from S3 to SQLite.
-        """
-        print(f"[SyncCoordinator] Starting initial sync from S3 for wiki {self.wiki_id}")
-        self._log_sync(f"S3: Starting initial sync for wiki")
-
-        try:
-            # Get all tiddlers from S3
-            remote_etags = self.s3_manager.list_objects_with_etags(self.wiki_id)
-
-            if not remote_etags:
-                print(f"[SyncCoordinator] No tiddlers in S3 for wiki {self.wiki_id}")
-                self._log_sync("S3: No tiddlers found in S3")
-                return {"status": "success", "downloaded": 0}
-
-            # Download all tiddlers
-            downloaded = 0
-            for title_hash in remote_etags:
-                try:
-                    result = self.s3_manager.download_tiddler(self.wiki_id, title_hash)
-                    if result:
-                        tiddler_data = result['tiddler_data']
-                        title = tiddler_data.get('title')
-
-                        if title:
-                            # Store in SQLite (source='initial' prevents callback)
-                            self.tiddler_store.put_tiddler(
-                                title, result['tiddler_json'], source='initial'
-                            )
-                            self.tiddler_store.update_etag_cache(
-                                title,
-                                local_etag=result['etag'],
-                                remote_etag=result['etag'],
-                                sync_status='synced'
-                            )
-                            downloaded += 1
-
-                except S3SyncError as e:
-                    print(f"[SyncCoordinator] Error downloading {title_hash}: {e}")
-
-            print(f"[SyncCoordinator] Initial sync complete: {downloaded} tiddlers")
-            self._log_sync(f"S3: Initial sync complete - {downloaded} tiddlers downloaded")
-            self._last_sync = datetime.utcnow().isoformat() + 'Z'
-            return {"status": "success", "downloaded": downloaded}
-
-        except NetworkError as e:
-            self._log_sync(f"S3: Initial sync failed - network error")
-            return {"status": "error", "error": "network", "message": str(e)}
-        except AuthenticationError as e:
-            self._log_sync(f"S3: Initial sync failed - auth error")
-            return {"status": "error", "error": "auth", "message": str(e)}
-        except S3SyncError as e:
-            self._log_sync(f"S3: Initial sync failed - {e}")
-            return {"status": "error", "error": "s3", "message": str(e)}
-
-    # =========================================================================
-    # Logging and Notification Methods
-    # =========================================================================
-
     def _log_sync(self, message: str):
-        """Log a sync event to TiddlyWiki's syncer.logger.
-
-        Args:
-            message: Log message (will be passed to JavaScript syncer.logger.log())
-        """
+        """Log sync message."""
         print(f"[SyncCoordinator] {message}")
-
-        if self.on_sync_log:
+        if self._on_sync_log:
             try:
-                self.on_sync_log(message)
+                self._on_sync_log(message)
             except Exception as e:
                 print(f"[SyncCoordinator] Sync log callback error: {e}")
 
     def _notify_user(self, title: str, notification_type: str, message: str):
-        """Send a notification to the user.
-
-        Triggers callback for immediate display (toast).
-
-        Args:
-            title: Related tiddler title
-            notification_type: Type of notification (conflict, undelete, etc.)
-            message: User-facing message
-        """
-        notification = {
-            "id": str(uuid.uuid4()),
-            "title": title,
-            "type": notification_type,
-            "message": message,
-            "timestamp": datetime.utcnow().isoformat() + 'Z'
-        }
-
-        # Trigger callback for immediate display (toast)
-        if self.on_notification:
+        """Send a notification to the user."""
+        if self._on_notification:
             try:
-                self.on_notification(notification)
+                self._on_notification({
+                    "id": str(uuid.uuid4()),
+                    "title": title,
+                    "type": notification_type,
+                    "message": message,
+                    "timestamp": datetime.utcnow().isoformat() + "Z",
+                })
             except Exception as e:
                 print(f"[SyncCoordinator] Notification callback error: {e}")
