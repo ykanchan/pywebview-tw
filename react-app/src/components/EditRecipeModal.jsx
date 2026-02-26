@@ -84,16 +84,30 @@ const EditRecipeModal = ({ recipe, bags, templateUpdates, onSave, onUpdatePinned
   };
 
   const handleAddBag = (bagId, access = 'shared') => {
-    const maxPriority = formData.bags.reduce((max, b) => Math.max(max, b.priority || 0), -1);
     const bag = bagMap[bagId];
-    const bagRef = { bag_id: bagId, access, priority: maxPriority + 1 };
+    const bagRef = { bag_id: bagId, access };
     if (access === 'template' && bag && bag.is_template) {
       bagRef.pinned_version = bag.content_version || 1;
     }
-    setFormData(prev => ({
-      ...prev,
-      bags: [...prev.bags, bagRef],
-    }));
+    setFormData(prev => {
+      const existingTemplates = prev.bags
+        .filter(b => b.access === 'template')
+        .sort((a, b) => a.priority - b.priority);
+      const existingNonTemplates = prev.bags
+        .filter(b => b.access !== 'template')
+        .sort((a, b) => a.priority - b.priority);
+
+      // Templates always at lowest priority, new bag at bottom of its section
+      let ordered;
+      if (access === 'template') {
+        ordered = [bagRef, ...existingTemplates, ...existingNonTemplates];
+      } else {
+        ordered = [...existingTemplates, bagRef, ...existingNonTemplates];
+      }
+
+      ordered.forEach((b, i) => { b.priority = i; });
+      return { ...prev, bags: ordered };
+    });
     setShowAddBag(false);
     setShowAddTemplateBag(false);
   };
@@ -126,11 +140,11 @@ const EditRecipeModal = ({ recipe, bags, templateUpdates, onSave, onUpdatePinned
   // Split bags into template and normal
   const templateBags = formData.bags
     .filter(b => b.access === 'template')
-    .sort((a, b) => a.priority - b.priority);
+    .sort((a, b) => b.priority - a.priority);
 
   const normalBags = formData.bags
     .filter(b => b.access !== 'template')
-    .sort((a, b) => a.priority - b.priority);
+    .sort((a, b) => b.priority - a.priority);
 
   // Build template update lookup
   const updateMap = {};
@@ -303,7 +317,7 @@ const EditRecipeModal = ({ recipe, bags, templateUpdates, onSave, onUpdatePinned
             <div className="form-group">
               <label>Bags</label>
               <p className="form-hint">
-                Private and shared bags. Resolved from top (lowest priority) to bottom (highest priority).
+                Private and shared bags. Top bag has highest priority. New tiddlers are created in the top-most writable bag.
               </p>
 
               <div className="bag-composer">

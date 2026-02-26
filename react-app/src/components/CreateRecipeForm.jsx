@@ -10,6 +10,7 @@ const CreateRecipeForm = ({ bags, onSubmit, onCancel }) => {
   });
   const [errors, setErrors] = useState({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [showAddTemplateBag, setShowAddTemplateBag] = useState(false);
 
   const validateForm = () => {
     const newErrors = {};
@@ -46,13 +47,19 @@ const CreateRecipeForm = ({ bags, onSubmit, onCancel }) => {
     }
   };
 
-  const toggleBag = (bagId) => {
-    setFormData(prev => {
-      const ids = prev.templateBagIds.includes(bagId)
-        ? prev.templateBagIds.filter(id => id !== bagId)
-        : [...prev.templateBagIds, bagId];
-      return { ...prev, templateBagIds: ids };
-    });
+  const handleAddTemplateBag = (bagId) => {
+    setFormData(prev => ({
+      ...prev,
+      templateBagIds: [...prev.templateBagIds, bagId],
+    }));
+    setShowAddTemplateBag(false);
+  };
+
+  const handleRemoveTemplateBag = (bagId) => {
+    setFormData(prev => ({
+      ...prev,
+      templateBagIds: prev.templateBagIds.filter(id => id !== bagId),
+    }));
   };
 
   const handleOverlayClick = (e) => {
@@ -129,30 +136,58 @@ const CreateRecipeForm = ({ bags, onSubmit, onCancel }) => {
               </label>
             </div>
 
-            {bags.length > 0 && (
-              <div className="form-group">
-                <label>Include Template Bags (optional)</label>
-                <p className="form-hint">
-                  Select existing bags to include as read-only templates. A private bag will be auto-created.
-                </p>
-                <div className="bag-selector">
-                  {bags.map(bag => (
-                    <label key={bag.id} className="bag-option">
-                      <input
-                        type="checkbox"
-                        checked={formData.templateBagIds.includes(bag.id)}
-                        onChange={() => toggleBag(bag.id)}
-                        disabled={isSubmitting}
-                      />
-                      <span className="bag-option-name">{bag.name}</span>
-                      {bag.description && (
-                        <span className="bag-option-desc">{bag.description}</span>
-                      )}
-                    </label>
-                  ))}
-                </div>
+            <div className="form-group">
+              <label style={{ color: '#f59e0b' }}>Template Bags</label>
+              <p className="form-hint">
+                Read-only bags with versioned content. A private bag will be auto-created.
+              </p>
+
+              <div className="bag-composer">
+                {formData.templateBagIds.map(bagId => {
+                  const bag = bags.find(b => b.id === bagId);
+                  return (
+                    <div key={bagId} className="bag-composer-item">
+                      <div className="bag-composer-info" style={{ flex: 1 }}>
+                        <span className="bag-composer-name">{bag ? bag.name : bagId.slice(0, 8)}</span>
+                        <span style={{ fontSize: '0.75rem', color: '#888', marginLeft: '8px' }}>
+                          v{bag?.content_version || 1}
+                        </span>
+                      </div>
+                      <button type="button" className="btn-icon-sm btn-remove"
+                        onClick={() => handleRemoveTemplateBag(bagId)}
+                        disabled={isSubmitting} title="Remove template bag">&times;</button>
+                    </div>
+                  );
+                })}
+
+                {formData.templateBagIds.length === 0 && (
+                  <p className="no-bags-msg">No template bags.</p>
+                )}
               </div>
-            )}
+
+              {bags.filter(b => b.is_template && !formData.templateBagIds.includes(b.id)).length > 0 && (
+                <div className="add-bag-section">
+                  {showAddTemplateBag ? (
+                    <div className="add-bag-dropdown">
+                      {bags.filter(b => b.is_template && !formData.templateBagIds.includes(b.id)).map(bag => (
+                        <button key={bag.id} type="button" className="add-bag-option"
+                          onClick={() => handleAddTemplateBag(bag.id)} disabled={isSubmitting}>
+                          {bag.name}
+                          <span style={{ fontSize: '0.7rem', color: '#888', marginLeft: '6px' }}>v{bag.content_version || 1}</span>
+                        </button>
+                      ))}
+                      <button type="button" className="btn btn-secondary btn-sm"
+                        onClick={() => setShowAddTemplateBag(false)}>Cancel</button>
+                    </div>
+                  ) : (
+                    <button type="button" className="btn btn-secondary btn-sm"
+                      onClick={() => setShowAddTemplateBag(true)} disabled={isSubmitting}>
+                      + Add Template Bag
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
 
             {errors.submit && (
               <div className="error-message">{errors.submit}</div>

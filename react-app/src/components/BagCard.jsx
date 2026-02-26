@@ -74,12 +74,16 @@ const BagCard = ({ bag, usage, onDelete, onEdit }) => {
 
       <div className="wiki-card-footer">
         {bag.is_template && onEdit && (
-          <button className="btn btn-primary btn-open" onClick={onEdit} title="Edit template bag contents">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-              <path d="M11.5 2.5l2 2M2 14l1-4 9-9 2 2-9 9-4 1z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-            </svg>
-            Edit
-          </button>
+          <>
+            <button className="btn btn-primary btn-open" onClick={onEdit} title="Open template bag">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                <path d="M2 3h12v10H2z" stroke="currentColor" strokeWidth="1.5"/>
+                <path d="M8 8l5-3M8 8l-5-3" stroke="currentColor" strokeWidth="1.5"/>
+              </svg>
+              Open
+            </button>
+            <span style={{ flex: 1 }} />
+          </>
         )}
         <button
           className="btn btn-danger btn-delete"
