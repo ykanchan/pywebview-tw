@@ -46,18 +46,21 @@ class HiddenBootAPI:
 class WindowManager:
     """Manages multiple pywebview windows for wiki viewing."""
 
-    def __init__(self, base_html: str = None, wikis_dir: str = None):
+    def __init__(self, base_html: str = None, wikis_dir: str = None, is_child_process: bool = False):
         """Initialize WindowManager.
 
         Args:
             base_html: Content of the base TiddlyWiki HTML template.
             wikis_dir: Absolute path to the wikis directory. Temp HTML files
                        are written here so relative asset paths resolve correctly.
+            is_child_process: If True, wiki window close allows native destroy
+                              (WKWebView blocks only the child's event loop).
         """
         self.wiki_windows: Dict[str, webview.Window] = {}
         self.main_window: Optional[webview.Window] = None
         self.base_html: Optional[str] = base_html
         self.wikis_dir: Optional[str] = wikis_dir
+        self.is_child_process: bool = is_child_process
         self._temp_files: Dict[str, tempfile.NamedTemporaryFile] = {}
 
     def set_main_window(self, window: webview.Window):
@@ -356,21 +359,23 @@ class WindowManager:
             if wiki_id in self._temp_files:
                 self._temp_files.pop(wiki_id).close()
 
-            # Cancel the native close to avoid WKWebView destruction which
-            # blocks the Cocoa main thread for ~10 seconds on macOS.
-            # Instead: hide the window and navigate to about:blank.
-            # The hidden blank WKWebView uses negligible resources.
-            try:
-                window.hide()
-            except Exception:
-                pass
-            try:
-                window.load_url('about:blank')
-            except Exception:
-                pass
-
-            print(f"[WindowManager] on_closing END (window hidden, no destroy)")
-            return False
+            if self.is_child_process:
+                # Child process: allow native close. WKWebView destruction
+                # blocks only this process's event loop — manager stays responsive.
+                print(f"[WindowManager] on_closing END (child process, native close)")
+                return None
+            else:
+                # Parent process: hide + blank to avoid blocking the Cocoa main thread.
+                try:
+                    window.hide()
+                except Exception:
+                    pass
+                try:
+                    window.load_url('about:blank')
+                except Exception:
+                    pass
+                print(f"[WindowManager] on_closing END (window hidden, no destroy)")
+                return False
 
         window.events.closing += on_closing
 

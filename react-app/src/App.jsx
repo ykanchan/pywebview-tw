@@ -37,7 +37,6 @@ function App() {
     // Refresh data when window regains focus (e.g., after template editor closes)
     // Use silent refresh — no loading spinner so cards stay visible/clickable
     const handleFocus = () => {
-      console.log('[React] handleFocus fired at', performance.now().toFixed(0));
       if (window.pywebview && window.pywebview.api) {
         loadData(true);
       }
@@ -79,8 +78,6 @@ function App() {
   };
 
   const loadData = async (silent = false) => {
-    const t0 = performance.now();
-    console.log('[React] loadData START (silent=' + silent + ') at', t0.toFixed(0));
     if (!silent) {
       setLoading(true);
     }
@@ -90,8 +87,6 @@ function App() {
         window.pywebview.api.list_recipes(),
         window.pywebview.api.list_bags(),
       ]);
-      const t1 = performance.now();
-      console.log('[React] loadData API returned in', (t1 - t0).toFixed(0), 'ms');
       setRecipes(recipeList);
       setBags(bagList);
     } catch (err) {
@@ -101,7 +96,6 @@ function App() {
       }
     } finally {
       setLoading(false);
-      console.log('[React] loadData DONE in', (performance.now() - t0).toFixed(0), 'ms');
     }
   };
 
@@ -170,7 +164,10 @@ function App() {
   const handleOpenRecipe = async (recipeId) => {
     try {
       setError(null);
-      await window.pywebview.api.open_recipe(recipeId);
+      const result = await window.pywebview.api.open_recipe(recipeId);
+      if (result && result.status === 'already_open') {
+        setError(result.message || 'This recipe is already open.');
+      }
     } catch (err) {
       console.error('Failed to open recipe:', err);
       setError('Failed to open recipe.');
@@ -211,7 +208,10 @@ function App() {
   const handleEditTemplateBag = async (bagId) => {
     try {
       setError(null);
-      await window.pywebview.api.open_template_bag(bagId);
+      const result = await window.pywebview.api.open_template_bag(bagId);
+      if (result && result.status === 'already_open') {
+        setError(result.message || 'This template editor is already open.');
+      }
     } catch (err) {
       console.error('Failed to open template bag:', err);
       setError('Failed to open template bag.');
