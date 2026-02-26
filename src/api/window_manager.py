@@ -83,6 +83,11 @@ class WindowManager:
             # Small delay to ensure the page DOM is fully ready
             time.sleep(0.5)
 
+            # Check if window was closed during the delay
+            if js_api and hasattr(js_api, "_closed") and js_api._closed:
+                print("[WindowManager] Window closed during injection delay, skipping")
+                return
+
             try:
                 print("[WindowManager] Injecting tiddlers and booting TiddlyWiki...")
 
@@ -336,24 +341,53 @@ class WindowManager:
             webview.settings["ALLOW_DOWNLOADS"] = True
 
         def on_closing():
-            print(f"[WindowManager] Wiki window closing: {wiki_name} (ID: {wiki_id})")
+            print(f"[WindowManager] on_closing START: {wiki_name} (ID: {wiki_id})")
+
+            # Clean up the WikiWindowAPI — stops sync, cancels timers,
+            # nulls window ref to prevent evaluate_js on destroyed window
+            if js_api and hasattr(js_api, "cleanup"):
+                try:
+                    js_api.cleanup()
+                except Exception as e:
+                    print(f"[WindowManager] Error during js_api cleanup: {e}")
+
             if wiki_id in self.wiki_windows:
                 del self.wiki_windows[wiki_id]
-                print(f"[WindowManager] Removed wiki {wiki_id} from tracking")
-            # Close temp file — auto-deletes
             if wiki_id in self._temp_files:
                 self._temp_files.pop(wiki_id).close()
-                print(f"[WindowManager] Temp file closed for wiki {wiki_id}")
+
+            # Cancel the native close to avoid WKWebView destruction which
+            # blocks the Cocoa main thread for ~10 seconds on macOS.
+            # Instead: hide the window and navigate to about:blank.
+            # The hidden blank WKWebView uses negligible resources.
+            try:
+                window.hide()
+            except Exception:
+                pass
+            try:
+                window.load_url('about:blank')
+            except Exception:
+                pass
+
+            print(f"[WindowManager] on_closing END (window hidden, no destroy)")
+            return False
 
         window.events.closing += on_closing
 
         def on_loaded():
+            # Skip if window was already cleaned up (e.g. about:blank after close)
+            if js_api and hasattr(js_api, "_closed") and js_api._closed:
+                print(f"[WindowManager] on_loaded skipped (window closed): {wiki_name}")
+                return
+
             print(f"[WindowManager] Wiki window loaded: {wiki_name}")
 
             # If a rebake is in progress, hold off on booting — wait then reload
             if js_api and hasattr(js_api, '_bake_ready') and not js_api._bake_ready.is_set():
                 def wait_and_reload():
                     time.sleep(0.3)
+                    if js_api and hasattr(js_api, "_closed") and js_api._closed:
+                        return
                     print(f"[WindowManager] Rebake in progress, waiting before boot...")
                     try:
                         window.evaluate_js("""

@@ -77,6 +77,9 @@ class WikiWindowAPI:
         self.is_template_editor = False
         self._template_bag_id = None
 
+        # Closed flag — set by cleanup() to stop zombie threads
+        self._closed = False
+
         # Debounced rebake state
         self._rebake_timer: Optional[threading.Timer] = None
         self._rebake_lock = threading.Lock()
@@ -100,6 +103,9 @@ class WikiWindowAPI:
         def push_initial_state():
             import time
             time.sleep(2.0)
+            if self._closed:
+                print(f"[WikiWindowAPI] Window closed, skipping initial state push")
+                return
             print(f"[WikiWindowAPI] Pushing initial sync state")
             if self._sync_coordinator:
                 self._push_status_to_tiddlywiki(
@@ -125,11 +131,14 @@ class WikiWindowAPI:
         When S3 sync is enabled, syncs with S3 first (push pending, pull remote)
         before returning SQLite changes.
         """
+        import time as _t; _t0 = _t.monotonic()
+        print(f"[WikiWindowAPI] get_updated_tiddlers START (closed={self._closed})")
         try:
             s3_sync_result = None
-            if self._sync_coordinator:
+            if self._sync_coordinator and not self._closed:
                 try:
                     s3_sync_result = self._sync_coordinator.sync_and_get_changes()
+                    print(f"[WikiWindowAPI] S3 sync took {(_t.monotonic()-_t0)*1000:.0f}ms")
                 except Exception as e:
                     print(f"[WikiWindowAPI] S3 sync error (continuing with local): {e}")
                     import traceback
@@ -152,6 +161,7 @@ class WikiWindowAPI:
 
                 result["s3_sync"] = s3_sync_result
 
+            print(f"[WikiWindowAPI] get_updated_tiddlers END in {(_t.monotonic()-_t0)*1000:.0f}ms")
             return result
         except Exception as e:
             print(f"[WikiWindowAPI] Error getting updated tiddlers: {e}")
@@ -178,6 +188,7 @@ class WikiWindowAPI:
         - New tiddler → highest-priority writable bag
         - No writable bag → error (read-only recipe)
         """
+        import time as _t; _t0 = _t.monotonic()
         try:
             # Determine target bag
             bag_id = self._tiddler_store.get_writable_bag_for_tiddler(title)
@@ -188,6 +199,9 @@ class WikiWindowAPI:
             result = self._tiddler_store.put_tiddler(
                 title, tiddler_json, source=source, bag_id=bag_id
             )
+            elapsed = (_t.monotonic()-_t0)*1000
+            if elapsed > 100:
+                print(f"[WikiWindowAPI] put_tiddler '{title}' SLOW: {elapsed:.0f}ms")
             return result
         except Exception as e:
             print(f"[WikiWindowAPI] Error putting tiddler '{title}': {e}")
@@ -324,6 +338,8 @@ class WikiWindowAPI:
         if not is_local_only:
             def _flush():
                 try:
+                    if self._closed:
+                        return
                     flush_result = self._sync_coordinator.flush_unsynced_to_s3()
                     if flush_result["pushed"] > 0:
                         print(f"[WikiWindowAPI] Flushed {flush_result['pushed']} local tiddlers to S3")
@@ -333,6 +349,8 @@ class WikiWindowAPI:
 
     def _on_tiddler_change(self, event: str, title: str, data: Optional[str] = None):
         """Handle tiddler change events for S3 sync and plugin rebake."""
+        if self._closed:
+            return
         if self._sync_coordinator:
             self._sync_coordinator.queue_push(title, event, data)
 
@@ -381,6 +399,8 @@ class WikiWindowAPI:
 
     def _do_rebake(self):
         """Run hidden boot bake and update the wiki window temp file."""
+        if self._closed:
+            return
         with self._rebake_lock:
             try:
                 print(f"[WikiWindowAPI] Rebake starting for recipe {self.recipe_id}")
@@ -417,7 +437,7 @@ class WikiWindowAPI:
 
     def _inject_tiddler_to_tiddlywiki(self, title: str):
         """Push a tiddler from SQLite into TiddlyWiki via evaluate_js."""
-        if not self._window:
+        if self._closed or not self._window:
             return
         try:
             tiddler_json = self._tiddler_store.get_tiddler(title)
@@ -438,7 +458,7 @@ class WikiWindowAPI:
 
     def _push_status_to_tiddlywiki(self, status: dict):
         """Push sync status update to TiddlyWiki."""
-        if not self._window:
+        if self._closed or not self._window:
             return
         try:
             status_json = json.dumps(status)
@@ -464,7 +484,7 @@ class WikiWindowAPI:
 
     def _push_notification_to_tiddlywiki(self, notification: dict):
         """Push a notification to TiddlyWiki."""
-        if not self._window:
+        if self._closed or not self._window:
             return
         try:
             notification_json = json.dumps(notification)
@@ -484,7 +504,7 @@ class WikiWindowAPI:
 
     def _push_sync_log_to_tiddlywiki(self, message: str):
         """Push a sync log message to TiddlyWiki's syncer.logger."""
-        if not self._window:
+        if self._closed or not self._window:
             return
         try:
             escaped_message = (
@@ -513,7 +533,7 @@ class WikiWindowAPI:
         - $:/plugins/custom/move-tiddler — TiddlerInfo tab with move UI
         - Message handlers for tm-get-tiddler-bag and tm-move-tiddler
         """
-        if not self._window:
+        if self._closed or not self._window:
             return
 
         # Only inject if there are multiple writable bags
@@ -650,7 +670,7 @@ class WikiWindowAPI:
         - $:/config/SyncPollingInterval — set to 120000ms (120s)
         - $:/plugins/custom/sync-now-button — page control button for manual sync
         """
-        if not self._window:
+        if self._closed or not self._window:
             return
 
         # Sync Now button wikitext (page control button)
@@ -715,7 +735,7 @@ class WikiWindowAPI:
         Only called when this WikiWindowAPI is a template editor.
         Shows current version and a button to bump + publish.
         """
-        if not self._window or not self._template_bag_id:
+        if self._closed or not self._window or not self._template_bag_id:
             return
 
         bag = self.wiki_manager.get_bag(self._template_bag_id)
@@ -807,6 +827,41 @@ class WikiWindowAPI:
             return self._sync_coordinator.get_sync_status()
         except Exception as e:
             return {"error": str(e)}
+
+    def cleanup(self):
+        """Full cleanup when the wiki window is closed.
+
+        Stops sync, cancels timers, unregisters callbacks, and nulls the
+        window reference so zombie threads cannot call evaluate_js on the
+        destroyed window (which blocks the main thread on macOS).
+        """
+        print(f"[WikiWindowAPI] Cleanup starting for recipe {self.recipe_id}")
+        self._closed = True
+
+        # Null the window first — guards in evaluate_js helpers check this
+        self._window = None
+
+        # Cancel any pending rebake timer
+        if self._rebake_timer:
+            self._rebake_timer.cancel()
+            self._rebake_timer = None
+        self._bake_ready.set()  # Unblock anything waiting on rebake
+
+        # Unregister tiddler change callback from TiddlerStore
+        if self._tiddler_store:
+            self._tiddler_store.unregister_sync_callback(self._on_tiddler_change)
+
+        # Stop sync coordinator — set _stopped first to abort any in-flight sync,
+        # then null callbacks so even if a running method reaches a callback it no-ops
+        if self._sync_coordinator:
+            self._sync_coordinator._stopped = True
+            self._sync_coordinator._on_status_change = None
+            self._sync_coordinator._on_notification = None
+            self._sync_coordinator._on_sync_log = None
+            self._sync_coordinator._on_error = None
+            self._sync_coordinator = None
+
+        print(f"[WikiWindowAPI] Cleanup complete for recipe {self.recipe_id}")
 
     def stop_sync(self):
         """Clean up sync coordinator (called when window closes)."""
@@ -1125,8 +1180,12 @@ class MultiWikiApp:
             raise
 
     def list_bags(self) -> list:
+        import time as _t; _t0 = _t.monotonic()
+        print(f"[API] list_bags START thread={threading.current_thread().name}")
         try:
-            return self.wiki_manager.list_bags()
+            result = self.wiki_manager.list_bags()
+            print(f"[API] list_bags completed in {(_t.monotonic()-_t0)*1000:.0f}ms")
+            return result
         except Exception as e:
             print(f"[API] Error listing bags: {e}")
             raise
@@ -1306,8 +1365,12 @@ class MultiWikiApp:
             raise
 
     def list_recipes(self) -> list:
+        import time as _t; _t0 = _t.monotonic()
+        print(f"[API] list_recipes START thread={threading.current_thread().name}")
         try:
-            return self.wiki_manager.list_recipes()
+            result = self.wiki_manager.list_recipes()
+            print(f"[API] list_recipes completed in {(_t.monotonic()-_t0)*1000:.0f}ms")
+            return result
         except Exception as e:
             print(f"[API] Error listing recipes: {e}")
             raise

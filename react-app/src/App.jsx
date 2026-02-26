@@ -35,9 +35,11 @@ function App() {
     window.addEventListener('pywebviewready', handlePywebviewReady);
 
     // Refresh data when window regains focus (e.g., after template editor closes)
+    // Use silent refresh — no loading spinner so cards stay visible/clickable
     const handleFocus = () => {
+      console.log('[React] handleFocus fired at', performance.now().toFixed(0));
       if (window.pywebview && window.pywebview.api) {
-        loadData();
+        loadData(true);
       }
     };
     window.addEventListener('focus', handleFocus);
@@ -76,21 +78,30 @@ function App() {
     setS3Unlocked(false);
   };
 
-  const loadData = async () => {
-    setLoading(true);
+  const loadData = async (silent = false) => {
+    const t0 = performance.now();
+    console.log('[React] loadData START (silent=' + silent + ') at', t0.toFixed(0));
+    if (!silent) {
+      setLoading(true);
+    }
     setError(null);
     try {
       const [recipeList, bagList] = await Promise.all([
         window.pywebview.api.list_recipes(),
         window.pywebview.api.list_bags(),
       ]);
+      const t1 = performance.now();
+      console.log('[React] loadData API returned in', (t1 - t0).toFixed(0), 'ms');
       setRecipes(recipeList);
       setBags(bagList);
     } catch (err) {
       console.error('[React] Failed to load data:', err);
-      setError('Failed to load data. Please try again.');
+      if (!silent) {
+        setError('Failed to load data. Please try again.');
+      }
     } finally {
       setLoading(false);
+      console.log('[React] loadData DONE in', (performance.now() - t0).toFixed(0), 'ms');
     }
   };
 

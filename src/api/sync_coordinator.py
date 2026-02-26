@@ -79,6 +79,7 @@ class SyncCoordinator:
         self._last_sync = None
         self._overwrite_log_dirty = False
         self._restored_titles = []
+        self._stopped = False  # Set by WikiWindowAPI.cleanup() to abort in-flight sync
 
     # =========================================================================
     # Writable Bag Helpers
@@ -119,8 +120,9 @@ class SyncCoordinator:
             "deleted_titles": [],
         }
 
-        if self._sync_in_progress:
-            self._log_sync("S3: Sync already in progress, skipping")
+        if self._stopped or self._sync_in_progress:
+            if self._sync_in_progress:
+                self._log_sync("S3: Sync already in progress, skipping")
             return result
 
         self._sync_in_progress = True
@@ -135,13 +137,16 @@ class SyncCoordinator:
 
             result["online"] = self._online
 
-            if not self._online:
-                self._log_sync("S3: Offline - skipping sync")
+            if not self._online or self._stopped:
+                if not self._online:
+                    self._log_sync("S3: Offline - skipping sync")
                 return result
 
             if self.local_only:
                 # Local-only: pull from template/shared bags only (download-only)
                 for bag in self._get_template_bags() + self._get_shared_bags():
+                    if self._stopped:
+                        return result
                     bag_id = bag["bag_id"]
                     pull_result = self._pull_bag_from_s3(bag_id)
                     result["pulled"] += pull_result.get("pulled", 0)
@@ -150,11 +155,14 @@ class SyncCoordinator:
                     result["deleted_titles"].extend(pull_result.get("deleted_titles", []))
             else:
                 # Normal: process offline queue and pull from writable bags
-                queue_result = self._process_offline_queue()
-                result["pushed"] += queue_result.get("pushed", 0)
-                result["errors"] += queue_result.get("errors", 0)
+                if not self._stopped:
+                    queue_result = self._process_offline_queue()
+                    result["pushed"] += queue_result.get("pushed", 0)
+                    result["errors"] += queue_result.get("errors", 0)
 
                 for bag in self._get_writable_bags():
+                    if self._stopped:
+                        return result
                     bag_id = bag["bag_id"]
                     pull_result = self._pull_bag_from_s3(bag_id)
                     result["pulled"] += pull_result.get("pulled", 0)
@@ -163,8 +171,9 @@ class SyncCoordinator:
                     result["downloaded_titles"].extend(pull_result.get("downloaded_titles", []))
                     result["deleted_titles"].extend(pull_result.get("deleted_titles", []))
 
-            self._last_sync = datetime.utcnow().isoformat() + "Z"
-            self._notify_status_change()
+            if not self._stopped:
+                self._last_sync = datetime.utcnow().isoformat() + "Z"
+                self._notify_status_change()
 
         except Exception as e:
             self._handle_error(f"Sync failed: {e}", alert=True)
@@ -204,7 +213,7 @@ class SyncCoordinator:
             tiddler_data: JSON string for put operations
             bag_id: Explicit bag ID override (used by move_tiddler)
         """
-        if self.local_only:
+        if self.local_only or self._stopped:
             return
 
         # Skip drafts
@@ -699,7 +708,7 @@ class SyncCoordinator:
         self._log_sync(f"S3: Processing {len(queue)} offline queue items")
 
         for item in queue:
-            if not self._online:
+            if not self._online or self._stopped:
                 break
 
             try:
@@ -746,6 +755,8 @@ class SyncCoordinator:
             )
 
             for tiddler_data in tiddlers:
+                if self._stopped:
+                    return result
                 title = tiddler_data.get("title", "")
                 if not title:
                     result["skipped"] += 1
