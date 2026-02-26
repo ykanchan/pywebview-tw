@@ -71,17 +71,22 @@ class WikiWindowAPI:
         # Initialize TiddlerStore and configure recipe
         self._tiddler_store = TiddlerStore(recipe_id, Path(wiki_dir))
         self._tiddler_store.set_recipe(self._recipe_bags)
-        print(f"[WikiWindowAPI] TiddlerStore initialized for recipe {recipe_id} with {len(self._recipe_bags)} bag(s)")
+        print(
+            f"[WikiWindowAPI] TiddlerStore initialized for recipe {recipe_id} with {len(self._recipe_bags)} bag(s)"
+        )
 
         # Template editor flags (set externally for ephemeral template editing)
         self.is_template_editor = False
         self._template_bag_id = None
 
-        # Debounced rebake state
-        self._rebake_timer: Optional[threading.Timer] = None
-        self._rebake_lock = threading.Lock()
-        self._bake_ready = threading.Event()
-        self._bake_ready.set()
+        # Two-phase boot state
+        self._boot_phase = "ready"  # "loading_screen" | "baking" | "baked" | "ready"
+        self._bake_event = threading.Event()
+        self._bake_result = {}  # {'html': ...} or {'error': ...}
+        self._bake_boot_js = None  # Boot JS string, set by bake_in_visible_window
+        self._needs_rebake = (
+            False  # Set on plugin change, triggers rebake on next reload
+        )
 
         # Register tiddler change callback
         self._tiddler_store.register_sync_callback(
@@ -99,6 +104,7 @@ class WikiWindowAPI:
 
         def push_initial_state():
             import time
+
             time.sleep(2.0)
             print(f"[WikiWindowAPI] Pushing initial sync state")
             if self._sync_coordinator:
@@ -112,6 +118,59 @@ class WikiWindowAPI:
                 self._inject_template_editor_controls()
 
         threading.Thread(target=push_initial_state, daemon=True).start()
+
+    # =========================================================================
+    # Two-Phase Boot — Bake Callbacks (called from TiddlyWiki JS)
+    # =========================================================================
+
+    def receive_baked_html(self, html: str):
+        """Called from TiddlyWiki JS after renderTiddler completes during baking."""
+        print(f"[WikiWindowAPI] Received baked HTML ({len(html)} bytes)")
+        self._bake_result["html"] = html
+        self._bake_event.set()
+
+    def receive_error(self, message: str):
+        """Called from TiddlyWiki JS if baking failed."""
+        print(f"[WikiWindowAPI] Baking error: {message}")
+        self._bake_result["error"] = message
+        self._bake_event.set()
+
+    def _complete_bake_and_load(self):
+        """Wait for bake result, cache it, update temp file, and navigate to baked HTML."""
+        fired = self._bake_event.wait(timeout=45.0)
+        if not fired:
+            print(f"[WikiWindowAPI] Bake timeout for recipe {self.recipe_id}")
+            self._boot_phase = "ready"
+            return
+
+        if "error" in self._bake_result:
+            print(f"[WikiWindowAPI] Bake failed: {self._bake_result['error']}")
+            self._boot_phase = "ready"
+            return
+
+        baked_html = self._bake_result["html"]
+
+        # Cache in SQLite
+        plugin_hash = self._tiddler_store.compute_plugin_hash()
+        self._tiddler_store.update_html_cache(baked_html, plugin_hash)
+        print(f"[WikiWindowAPI] Baking complete, {len(baked_html)} bytes cached")
+
+        # Brief pause to let baking TiddlyWiki's pending operations settle.
+        # During baking, TiddlyWiki's syncer may call API methods (e.g.
+        # get_updated_tiddlers). If we navigate before those return callbacks
+        # execute, pywebview throws a JavascriptException. This delay lets
+        # those in-flight calls complete before we replace the page.
+        import time
+
+        time.sleep(1.0)
+
+        # Transition to baked phase and navigate
+        self._boot_phase = "baked"
+        self._window_manager.update_wiki_temp_file(self.recipe_id, baked_html)
+        if self._window:
+            tmp = self._window_manager._temp_files.get(self.recipe_id)
+            if tmp:
+                self._window.load_url(tmp.name)
 
     # =========================================================================
     # Tiddler Sync Adaptor Methods (called by TiddlyWiki syncer)
@@ -133,6 +192,7 @@ class WikiWindowAPI:
                 except Exception as e:
                     print(f"[WikiWindowAPI] S3 sync error (continuing with local): {e}")
                     import traceback
+
                     traceback.print_exc()
 
             result = self._tiddler_store.get_updated_tiddlers(
@@ -156,6 +216,7 @@ class WikiWindowAPI:
         except Exception as e:
             print(f"[WikiWindowAPI] Error getting updated tiddlers: {e}")
             import traceback
+
             traceback.print_exc()
             raise
 
@@ -166,6 +227,7 @@ class WikiWindowAPI:
         except Exception as e:
             print(f"[WikiWindowAPI] Error getting tiddler '{title}': {e}")
             import traceback
+
             traceback.print_exc()
             raise
 
@@ -192,6 +254,7 @@ class WikiWindowAPI:
         except Exception as e:
             print(f"[WikiWindowAPI] Error putting tiddler '{title}': {e}")
             import traceback
+
             traceback.print_exc()
             raise
 
@@ -228,7 +291,10 @@ class WikiWindowAPI:
                 # Check if this bag is writable
                 bag_access = self._get_bag_access(bag_id)
                 if bag_access == "template":
-                    return {"success": False, "error": "Cannot delete from template bag"}
+                    return {
+                        "success": False,
+                        "error": "Cannot delete from template bag",
+                    }
 
                 deleted = self._tiddler_store.delete_tiddler(
                     title, source=source, bag_id=bag_id
@@ -240,6 +306,7 @@ class WikiWindowAPI:
         except Exception as e:
             print(f"[WikiWindowAPI] Error deleting tiddler '{title}': {e}")
             import traceback
+
             traceback.print_exc()
             raise
 
@@ -258,14 +325,19 @@ class WikiWindowAPI:
             if self._s3_manager:
                 try:
                     self._s3_manager.upload_recipe_html(self.recipe_id, html_content)
-                    print(f"[WikiWindowAPI] HTML uploaded to S3 for recipe {self.recipe_id}")
+                    print(
+                        f"[WikiWindowAPI] HTML uploaded to S3 for recipe {self.recipe_id}"
+                    )
                 except Exception as s3_error:
-                    print(f"[WikiWindowAPI] S3 HTML upload failed (non-fatal): {s3_error}")
+                    print(
+                        f"[WikiWindowAPI] S3 HTML upload failed (non-fatal): {s3_error}"
+                    )
 
             return "Save successful"
         except Exception as e:
             print(f"[WikiWindowAPI] Error saving: {e}")
             import traceback
+
             traceback.print_exc()
             raise
 
@@ -296,11 +368,15 @@ class WikiWindowAPI:
                 b["access"] in ("template", "shared") for b in self._recipe_bags
             )
             if not has_remote_bags:
-                print(f"[WikiWindowAPI] Local-only recipe with no remote bags, skipping sync init")
+                print(
+                    f"[WikiWindowAPI] Local-only recipe with no remote bags, skipping sync init"
+                )
                 return
 
         mode = "pull-only (local)" if is_local_only else "full"
-        print(f"[WikiWindowAPI] Initializing S3 sync ({mode}) for recipe {self.recipe_id}")
+        print(
+            f"[WikiWindowAPI] Initializing S3 sync ({mode}) for recipe {self.recipe_id}"
+        )
 
         self._sync_coordinator = SyncCoordinator(
             recipe_id=self.recipe_id,
@@ -322,13 +398,17 @@ class WikiWindowAPI:
 
         # If recipe was previously local_only, flush any unsynced local tiddlers to S3
         if not is_local_only:
+
             def _flush():
                 try:
                     flush_result = self._sync_coordinator.flush_unsynced_to_s3()
                     if flush_result["pushed"] > 0:
-                        print(f"[WikiWindowAPI] Flushed {flush_result['pushed']} local tiddlers to S3")
+                        print(
+                            f"[WikiWindowAPI] Flushed {flush_result['pushed']} local tiddlers to S3"
+                        )
                 except Exception as e:
                     print(f"[WikiWindowAPI] Flush unsynced failed (non-fatal): {e}")
+
             threading.Thread(target=_flush, daemon=True).start()
 
     def _on_tiddler_change(self, event: str, title: str, data: Optional[str] = None):
@@ -353,11 +433,13 @@ class WikiWindowAPI:
             except (json.JSONDecodeError, Exception):
                 pass
         elif event == "delete":
-            is_plugin = title.startswith("$:/plugins/") or title.startswith("$:/themes/")
+            is_plugin = title.startswith("$:/plugins/") or title.startswith(
+                "$:/themes/"
+            )
 
         if is_plugin:
-            print(f"[WikiWindowAPI] Plugin tiddler changed, scheduling rebake: {title}")
-            self._schedule_rebake()
+            print(f"[WikiWindowAPI] Plugin tiddler changed, flagging rebake: {title}")
+            self._flag_needs_rebake()
 
     def _get_bag_access(self, bag_id: str) -> str:
         """Get the access mode of a bag in this recipe."""
@@ -367,49 +449,13 @@ class WikiWindowAPI:
         return "private"
 
     # =========================================================================
-    # Debounced Rebake
+    # Plugin Rebake Flag
     # =========================================================================
 
-    def _schedule_rebake(self):
-        """Schedule a debounced rebake (3s after last plugin change)."""
-        self._bake_ready.clear()
-        if self._rebake_timer:
-            self._rebake_timer.cancel()
-        self._rebake_timer = threading.Timer(3.0, self._do_rebake)
-        self._rebake_timer.daemon = True
-        self._rebake_timer.start()
-
-    def _do_rebake(self):
-        """Run hidden boot bake and update the wiki window temp file."""
-        with self._rebake_lock:
-            try:
-                print(f"[WikiWindowAPI] Rebake starting for recipe {self.recipe_id}")
-
-                tiddlers = self._tiddler_store.get_all_tiddlers_as_list()
-                plugin_tiddlers = [
-                    t for t in tiddlers
-                    if t.get("plugin-type")
-                    or "$:/tags/RawMarkup" in (t.get("tags") or "")
-                    or (t.get("title") or "").startswith("$:/themes/")
-                ]
-
-                plugin_hash = self._tiddler_store.compute_plugin_hash()
-
-                baked_html = self._window_manager.bake_wiki_html(
-                    plugin_tiddlers=plugin_tiddlers,
-                    tiddler_store=self._tiddler_store,
-                    plugin_hash=plugin_hash,
-                )
-
-                print(f"[WikiWindowAPI] Rebake complete ({len(baked_html)} bytes)")
-                self._window_manager.update_wiki_temp_file(self.recipe_id, baked_html)
-
-            except Exception as e:
-                print(f"[WikiWindowAPI] Rebake failed: {e}")
-                import traceback
-                traceback.print_exc()
-            finally:
-                self._bake_ready.set()
+    def _flag_needs_rebake(self):
+        """Flag that a plugin changed and rebake is needed on next reload."""
+        self._needs_rebake = True
+        print(f"[WikiWindowAPI] Flagged needs_rebake for recipe {self.recipe_id}")
 
     # =========================================================================
     # TiddlyWiki JS Integration
@@ -527,11 +573,13 @@ class WikiWindowAPI:
         bag_list = []
         for bag_ref in self._recipe_bags:
             bag_meta = self.wiki_manager.get_bag(bag_ref["bag_id"])
-            bag_list.append({
-                "bag_id": bag_ref["bag_id"],
-                "bag_name": bag_meta["name"] if bag_meta else "Unknown",
-                "access": bag_ref["access"],
-            })
+            bag_list.append(
+                {
+                    "bag_id": bag_ref["bag_id"],
+                    "bag_name": bag_meta["name"] if bag_meta else "Unknown",
+                    "access": bag_ref["access"],
+                }
+            )
         bag_list_json = json.dumps(bag_list)
 
         # Wikitext for the TiddlerInfo tab
@@ -635,7 +683,9 @@ class WikiWindowAPI:
 
         try:
             self._window.evaluate_js(js_code)
-            print(f"[WikiWindowAPI] Move tiddler widget injected ({len(writable_bags)} writable bags)")
+            print(
+                f"[WikiWindowAPI] Move tiddler widget injected ({len(writable_bags)} writable bags)"
+            )
         except Exception as e:
             print(f"[WikiWindowAPI] Error injecting move widget: {e}")
 
@@ -701,7 +751,9 @@ class WikiWindowAPI:
 
         try:
             self._window.evaluate_js(js_code)
-            print("[WikiWindowAPI] Sync controls injected (120s interval + Sync Now button)")
+            print(
+                "[WikiWindowAPI] Sync controls injected (120s interval + Sync Now button)"
+            )
         except Exception as e:
             print(f"[WikiWindowAPI] Error injecting sync controls: {e}")
 
@@ -786,7 +838,9 @@ class WikiWindowAPI:
 
         try:
             self._window.evaluate_js(js_code)
-            print(f"[WikiWindowAPI] Template editor controls injected (v{current_version})")
+            print(
+                f"[WikiWindowAPI] Template editor controls injected (v{current_version})"
+            )
         except Exception as e:
             print(f"[WikiWindowAPI] Error injecting template editor controls: {e}")
 
@@ -825,10 +879,10 @@ class WikiWindowAPI:
         Increments content_version, syncs all bag tiddlers to S3, and
         uploads updated metadata.
         """
-        if not getattr(self, 'is_template_editor', False):
+        if not getattr(self, "is_template_editor", False):
             return {"error": "Not a template editor"}
 
-        bag_id = getattr(self, '_template_bag_id', None)
+        bag_id = getattr(self, "_template_bag_id", None)
         if not bag_id:
             return {"error": "No template bag ID"}
 
@@ -847,10 +901,14 @@ class WikiWindowAPI:
                         continue
                     try:
                         tiddler_json = json.dumps(tiddler_data)
-                        etag = self._s3_manager.upload_tiddler(bag_id, title, tiddler_json)
+                        etag = self._s3_manager.upload_tiddler(
+                            bag_id, title, tiddler_json
+                        )
                         self._tiddler_store.update_etag_cache(
-                            bag_id, title,
-                            local_etag=etag, remote_etag=etag,
+                            bag_id,
+                            title,
+                            local_etag=etag,
+                            remote_etag=etag,
                             sync_status="synced",
                         )
                         pushed += 1
@@ -859,7 +917,9 @@ class WikiWindowAPI:
 
                 # Upload updated metadata
                 self._s3_manager.upload_bag_metadata(bag_id, bag)
-                print(f"[WikiWindowAPI] Released template v{new_version}: pushed {pushed} tiddlers")
+                print(
+                    f"[WikiWindowAPI] Released template v{new_version}: pushed {pushed} tiddlers"
+                )
 
             return {
                 "success": True,
@@ -875,12 +935,14 @@ class WikiWindowAPI:
         result = []
         for bag_ref in self._recipe_bags:
             bag_meta = self.wiki_manager.get_bag(bag_ref["bag_id"])
-            result.append({
-                "bag_id": bag_ref["bag_id"],
-                "bag_name": bag_meta["name"] if bag_meta else "Unknown",
-                "access": bag_ref["access"],
-                "priority": bag_ref["priority"],
-            })
+            result.append(
+                {
+                    "bag_id": bag_ref["bag_id"],
+                    "bag_name": bag_meta["name"] if bag_meta else "Unknown",
+                    "access": bag_ref["access"],
+                    "priority": bag_ref["priority"],
+                }
+            )
         return result
 
     def get_tiddler_bag_info(self, title: str) -> dict:
@@ -923,7 +985,9 @@ class WikiWindowAPI:
             if target_access == "template":
                 return {"error": "Cannot move to a template bag"}
 
-            result = self._tiddler_store.move_tiddler(title, source_bag_id, target_bag_id)
+            result = self._tiddler_store.move_tiddler(
+                title, source_bag_id, target_bag_id
+            )
             if not result.get("success"):
                 return result
 
@@ -941,7 +1005,9 @@ class WikiWindowAPI:
 
             source_meta = self.wiki_manager.get_bag(source_bag_id)
             target_meta = self.wiki_manager.get_bag(target_bag_id)
-            print(f"[WikiWindowAPI] Moved '{title}' from '{source_meta['name'] if source_meta else source_bag_id}' to '{target_meta['name'] if target_meta else target_bag_id}'")
+            print(
+                f"[WikiWindowAPI] Moved '{title}' from '{source_meta['name'] if source_meta else source_bag_id}' to '{target_meta['name'] if target_meta else target_bag_id}'"
+            )
 
             return {
                 "success": True,
@@ -954,6 +1020,7 @@ class WikiWindowAPI:
         except Exception as e:
             print(f"[WikiWindowAPI] Error moving tiddler: {e}")
             import traceback
+
             traceback.print_exc()
             return {"error": str(e)}
 
@@ -1020,7 +1087,10 @@ class WikiWindowAPI:
             return {"error": str(e)}
 
     def diff_tiddler_versions(
-        self, title: str, version_id_old: str, version_id_new: str,
+        self,
+        title: str,
+        version_id_old: str,
+        version_id_new: str,
         diff_format: str = "unified",
     ) -> dict:
         if not self._s3_manager:
@@ -1084,11 +1154,17 @@ class MultiWikiApp:
         master_password = os.environ.get("S3_MASTER_PASSWORD")
 
         if bucket and access_key and secret_key:
-            print(f"[API] Auto-configuring S3 from env: bucket={bucket}, region={region}")
+            print(
+                f"[API] Auto-configuring S3 from env: bucket={bucket}, region={region}"
+            )
             try:
                 if master_password:
                     self._credential_manager.store_credentials(
-                        access_key, secret_key, bucket, region, master_password,
+                        access_key,
+                        secret_key,
+                        bucket,
+                        region,
+                        master_password,
                     )
 
                 self._s3_manager = S3SyncManager(
@@ -1147,7 +1223,9 @@ class MultiWikiApp:
             print(f"[API] Error deleting bag: {e}")
             raise
 
-    def update_bag(self, bag_id: str, name: str = None, description: str = None) -> dict:
+    def update_bag(
+        self, bag_id: str, name: str = None, description: str = None
+    ) -> dict:
         try:
             result = self.wiki_manager.update_bag(bag_id, name, description)
 
@@ -1169,13 +1247,17 @@ class MultiWikiApp:
     def create_template_bag(self, name: str, description: str = "") -> dict:
         try:
             bag = self.wiki_manager.create_template_bag(name, description)
-            print(f"[API] Created template bag: {bag['name']} ({bag['id']}) v{bag['content_version']}")
+            print(
+                f"[API] Created template bag: {bag['name']} ({bag['id']}) v{bag['content_version']}"
+            )
 
             if self._s3_unlocked and self._s3_manager:
                 try:
                     self._s3_manager.upload_bag_metadata(bag["id"], bag)
                 except Exception as e:
-                    print(f"[API] S3 template bag metadata upload failed (non-fatal): {e}")
+                    print(
+                        f"[API] S3 template bag metadata upload failed (non-fatal): {e}"
+                    )
 
             return bag
         except Exception as e:
@@ -1190,7 +1272,9 @@ class MultiWikiApp:
             if self._s3_unlocked and self._s3_manager:
                 try:
                     self._s3_manager.upload_bag_metadata(bag_id, bag)
-                    print(f"[API] Uploaded template bag metadata v{bag['content_version']} to S3")
+                    print(
+                        f"[API] Uploaded template bag metadata v{bag['content_version']} to S3"
+                    )
                 except Exception as e:
                     print(f"[API] S3 metadata upload failed (non-fatal): {e}")
 
@@ -1234,20 +1318,28 @@ class MultiWikiApp:
                     if bag_meta:
                         available = bag_meta.get("content_version", 1)
 
-                result.append({
-                    "bag_id": bag_id,
-                    "bag_name": self.wiki_manager.get_bag(bag_id).get("name", "Unknown") if self.wiki_manager.get_bag(bag_id) else "Unknown",
-                    "pinned_version": pinned,
-                    "available_version": available,
-                    "has_update": available > pinned,
-                })
+                result.append(
+                    {
+                        "bag_id": bag_id,
+                        "bag_name": (
+                            self.wiki_manager.get_bag(bag_id).get("name", "Unknown")
+                            if self.wiki_manager.get_bag(bag_id)
+                            else "Unknown"
+                        ),
+                        "pinned_version": pinned,
+                        "available_version": available,
+                        "has_update": available > pinned,
+                    }
+                )
 
             return result
         except Exception as e:
             print(f"[API] Error checking template updates: {e}")
             return []
 
-    def update_pinned_version(self, recipe_id: str, bag_id: str, version: int = None) -> dict:
+    def update_pinned_version(
+        self, recipe_id: str, bag_id: str, version: int = None
+    ) -> dict:
         """Update the pinned version of a template bag in a recipe.
 
         If version is None, pins to the latest available version.
@@ -1266,7 +1358,9 @@ class MultiWikiApp:
                     bag_meta = self.wiki_manager.get_bag(bag_id)
                     version = bag_meta.get("content_version", 1) if bag_meta else 1
 
-            recipe = self.wiki_manager.update_bag_pinned_version(recipe_id, bag_id, version)
+            recipe = self.wiki_manager.update_bag_pinned_version(
+                recipe_id, bag_id, version
+            )
 
             # Sync updated recipe to S3
             if self._s3_unlocked and self._s3_manager:
@@ -1275,7 +1369,9 @@ class MultiWikiApp:
                 except Exception:
                     pass
 
-            print(f"[API] Updated pinned version: bag {bag_id} → v{version} in recipe {recipe_id}")
+            print(
+                f"[API] Updated pinned version: bag {bag_id} → v{version} in recipe {recipe_id}"
+            )
             return {"success": True, "pinned_version": version}
         except Exception as e:
             print(f"[API] Error updating pinned version: {e}")
@@ -1286,14 +1382,19 @@ class MultiWikiApp:
     # =========================================================================
 
     def create_recipe(
-        self, name: str, description: str = "", template_bag_ids: list = None,
+        self,
+        name: str,
+        description: str = "",
+        template_bag_ids: list = None,
         local_only: bool = False,
     ) -> dict:
         try:
             recipe = self.wiki_manager.create_recipe(
                 name, description, template_bag_ids, local_only=local_only
             )
-            print(f"[API] Created recipe: {recipe['name']} ({recipe['id']}) local_only={local_only}")
+            print(
+                f"[API] Created recipe: {recipe['name']} ({recipe['id']}) local_only={local_only}"
+            )
 
             # Auto-enable S3 sync for new recipes (skip for local_only)
             if not local_only and self._s3_unlocked and self._s3_manager:
@@ -1322,11 +1423,13 @@ class MultiWikiApp:
             enriched_bags = []
             for bag_ref in recipe.get("bags", []):
                 bag = self.wiki_manager.get_bag(bag_ref["bag_id"])
-                enriched_bags.append({
-                    **bag_ref,
-                    "bag_name": bag["name"] if bag else "Unknown",
-                    "bag_description": bag.get("description", "") if bag else "",
-                })
+                enriched_bags.append(
+                    {
+                        **bag_ref,
+                        "bag_name": bag["name"] if bag else "Unknown",
+                        "bag_description": bag.get("description", "") if bag else "",
+                    }
+                )
             recipe_copy = dict(recipe)
             recipe_copy["bags"] = enriched_bags
             return recipe_copy
@@ -1350,11 +1453,16 @@ class MultiWikiApp:
             raise
 
     def update_recipe(
-        self, recipe_id: str, name: str = None, description: str = None,
-        local_only: bool = None
+        self,
+        recipe_id: str,
+        name: str = None,
+        description: str = None,
+        local_only: bool = None,
     ) -> dict:
         try:
-            result = self.wiki_manager.update_recipe(recipe_id, name, description, local_only)
+            result = self.wiki_manager.update_recipe(
+                recipe_id, name, description, local_only
+            )
 
             if self._s3_unlocked and self._s3_manager:
                 try:
@@ -1366,7 +1474,9 @@ class MultiWikiApp:
                 if local_only is False:
                     try:
                         self._credential_manager.set_recipe_s3_enabled(recipe_id, True)
-                        print(f"[API] Auto-enabled S3 for recipe {recipe_id} (local_only removed)")
+                        print(
+                            f"[API] Auto-enabled S3 for recipe {recipe_id} (local_only removed)"
+                        )
                     except Exception as e:
                         print(f"[API] Warning: could not enable S3 for recipe: {e}")
 
@@ -1423,8 +1533,9 @@ class MultiWikiApp:
 
             self.wiki_manager.update_last_opened(recipe_id)
 
-            # Get baked wiki HTML
+            # Get baked wiki HTML (None on cache miss)
             wiki_html = self._get_or_bake_recipe_html(recipe_id)
+            needs_bake = wiki_html is None
 
             # Detect platform
             is_android_env = (
@@ -1446,14 +1557,25 @@ class MultiWikiApp:
                     self.window_manager,
                     s3_manager=self._s3_manager if self._s3_unlocked else None,
                     credential_manager=self._credential_manager,
-
                 )
+
+                if needs_bake:
+                    self._mobile_wiki_api._boot_phase = "loading_screen"
 
                 self.window_manager.load_wiki_html_in_window(
                     self.window_manager.main_window,
                     wiki_html,
                     js_api=self._mobile_wiki_api,
                 )
+
+                if needs_bake:
+                    # Set _window directly (not set_window()) to avoid premature UI injection
+                    self._mobile_wiki_api._window = self.window_manager.main_window
+                    self._start_visible_bake(
+                        recipe_id,
+                        self._mobile_wiki_api,
+                        self.window_manager.main_window,
+                    )
 
                 return {
                     "status": "success",
@@ -1472,18 +1594,26 @@ class MultiWikiApp:
                     self.window_manager,
                     s3_manager=self._s3_manager if self._s3_unlocked else None,
                     credential_manager=self._credential_manager,
-
                 )
 
-                self.window_manager.create_wiki_window(
+                if needs_bake:
+                    wiki_api._boot_phase = "loading_screen"
+
+                window = self.window_manager.create_wiki_window(
                     recipe_id, wiki_html, recipe["name"], js_api=wiki_api
                 )
+
+                if needs_bake:
+                    # Set _window directly (not set_window()) to avoid premature UI injection
+                    wiki_api._window = window
+                    self._start_visible_bake(recipe_id, wiki_api, window)
 
                 return {"status": "success", "recipe_id": recipe_id, "is_mobile": False}
 
         except Exception as e:
             print(f"[API] Error opening recipe: {e}")
             import traceback
+
             traceback.print_exc()
             raise
 
@@ -1500,17 +1630,20 @@ class MultiWikiApp:
             ephemeral_id = f"_template_{bag_id}"
 
             # Build ephemeral recipe bags — single bag with private access (writable)
-            ephemeral_bags = [{
-                "bag_id": bag_id,
-                "access": "private",
-                "priority": 0,
-            }]
+            ephemeral_bags = [
+                {
+                    "bag_id": bag_id,
+                    "access": "private",
+                    "priority": 0,
+                }
+            ]
 
             # Get baked HTML for the ephemeral recipe
             wikis_dir = str(self.wiki_manager._wikis_dir)
             store = TiddlerStore(ephemeral_id, Path(wikis_dir))
             store.set_recipe(ephemeral_bags)
 
+            wiki_html = None
             try:
                 plugin_hash = store.compute_plugin_hash()
                 cached_html = store.get_cached_html(plugin_hash)
@@ -1520,14 +1653,11 @@ class MultiWikiApp:
                     plugin_tiddlers = self._get_plugin_tiddlers_for_baking(store)
                     if not plugin_tiddlers and not plugin_hash:
                         wiki_html = self._base_html
-                    else:
-                        wiki_html = self.window_manager.bake_wiki_html(
-                            plugin_tiddlers=plugin_tiddlers,
-                            tiddler_store=store,
-                            plugin_hash=plugin_hash,
-                        )
+                    # Otherwise wiki_html stays None — two-phase boot needed
             finally:
                 store.close()
+
+            needs_bake = wiki_html is None
 
             # Build ephemeral recipe dict (not saved to recipes.json)
             ephemeral_recipe = {
@@ -1550,11 +1680,19 @@ class MultiWikiApp:
             wiki_api.is_template_editor = True
             wiki_api._template_bag_id = bag_id
 
+            if needs_bake:
+                wiki_api._boot_phase = "loading_screen"
+
             # Open in new window
             window_title = f"Template: {bag['name']} (v{bag.get('content_version', 1)})"
-            self.window_manager.create_wiki_window(
+            window = self.window_manager.create_wiki_window(
                 ephemeral_id, wiki_html, window_title, js_api=wiki_api
             )
+
+            if needs_bake:
+                # Set _window directly (not set_window()) to avoid premature UI injection
+                wiki_api._window = window
+                self._start_visible_bake(ephemeral_id, wiki_api, window)
 
             print(f"[API] Opened template bag '{bag['name']}' for editing")
             return {"status": "success", "bag_id": bag_id, "bag_name": bag["name"]}
@@ -1562,11 +1700,16 @@ class MultiWikiApp:
         except Exception as e:
             print(f"[API] Error opening template bag: {e}")
             import traceback
+
             traceback.print_exc()
             raise
 
-    def _get_or_bake_recipe_html(self, recipe_id: str) -> str:
-        """Get baked recipe HTML from cache or generate via hidden boot."""
+    def _get_or_bake_recipe_html(self, recipe_id: str) -> Optional[str]:
+        """Get baked recipe HTML from cache. Returns None on cache miss.
+
+        When None is returned, the caller must initiate a two-phase boot
+        in the visible window.
+        """
         wikis_dir = self.wiki_manager._wikis_dir
         store = TiddlerStore(recipe_id, wikis_dir)
 
@@ -1583,7 +1726,7 @@ class MultiWikiApp:
                 print(f"[API] Cache hit for recipe {recipe_id}")
                 return cached_html
 
-            print(f"[API] Cache miss for recipe {recipe_id}, baking...")
+            print(f"[API] Cache miss for recipe {recipe_id}")
 
             plugin_tiddlers = self._get_plugin_tiddlers_for_baking(store)
 
@@ -1592,29 +1735,60 @@ class MultiWikiApp:
                 store.update_html_cache(self._base_html, plugin_hash)
                 return self._base_html
 
-            baked_html = self.window_manager.bake_wiki_html(
-                plugin_tiddlers=plugin_tiddlers,
-                tiddler_store=store,
-                plugin_hash=plugin_hash,
-            )
-
-            print(f"[API] Baked HTML for recipe {recipe_id} ({len(baked_html)} bytes)")
-            return baked_html
+            # Cache miss with plugins — caller must do two-phase boot
+            return None
 
         finally:
             store.close()
 
     def _get_plugin_tiddlers_for_baking(self, store: TiddlerStore) -> list:
-        """Get plugin/theme/rawmarkup tiddlers for hidden boot baking."""
+        """Get plugin/theme/rawmarkup tiddlers for baking."""
         tiddlers = store.get_all_tiddlers_as_list()
         plugin_tiddlers = [
-            t for t in tiddlers
+            t
+            for t in tiddlers
             if t.get("plugin-type")
             or "$:/tags/RawMarkup" in (t.get("tags") or "")
             or (t.get("title") or "").startswith("$:/themes/")
         ]
         print(f"[API] Found {len(plugin_tiddlers)} plugin tiddlers for baking")
         return plugin_tiddlers
+
+    def _start_visible_bake(self, recipe_id: str, wiki_api, window):
+        """Kick off two-phase boot bake in a background thread.
+
+        Args:
+            recipe_id: The recipe UUID
+            wiki_api: WikiWindowAPI instance (has receive_baked_html, _bake_event, etc.)
+            window: The visible pywebview window
+        """
+
+        def do_bake():
+            try:
+                # Use wiki_api's already-configured tiddler store
+                store = wiki_api._tiddler_store
+                plugin_tiddlers = self._get_plugin_tiddlers_for_baking(store)
+
+                wiki_api._bake_event.clear()
+                wiki_api._bake_result = {}
+
+                self.window_manager.bake_in_visible_window(
+                    wiki_id=recipe_id,
+                    window=window,
+                    plugin_tiddlers=plugin_tiddlers,
+                    js_api=wiki_api,
+                )
+
+                # Wait for bake to complete and navigate to baked HTML
+                wiki_api._complete_bake_and_load()
+            except Exception as e:
+                print(f"[API] Visible bake failed: {e}")
+                import traceback
+
+                traceback.print_exc()
+                wiki_api._boot_phase = "ready"
+
+        threading.Thread(target=do_bake, daemon=True).start()
 
     # =========================================================================
     # Utility / Platform
@@ -1689,7 +1863,11 @@ class MultiWikiApp:
     ) -> dict:
         try:
             result = self._credential_manager.store_credentials(
-                access_key, secret_key, bucket, region, master_password,
+                access_key,
+                secret_key,
+                bucket,
+                region,
+                master_password,
             )
             self._unlock_s3_internal(master_password)
             return result
@@ -1744,7 +1922,9 @@ class MultiWikiApp:
             if not master_password:
                 return {"success": False, "error": "S3 not unlocked"}
 
-            unlock_result = self._unlock_s3_internal(master_password, sync_registry=False)
+            unlock_result = self._unlock_s3_internal(
+                master_password, sync_registry=False
+            )
             if not unlock_result.get("success"):
                 return unlock_result
 
@@ -1788,12 +1968,14 @@ class MultiWikiApp:
         result = []
         for recipe in recipes:
             s3_config = self._credential_manager.get_recipe_s3_config(recipe["id"])
-            result.append({
-                **recipe,
-                "s3_enabled": s3_config.get("s3_enabled", False),
-                "local_only": recipe.get("local_only", False),
-                "last_sync": s3_config.get("last_registry_sync"),
-            })
+            result.append(
+                {
+                    **recipe,
+                    "s3_enabled": s3_config.get("s3_enabled", False),
+                    "local_only": recipe.get("local_only", False),
+                    "last_sync": s3_config.get("last_registry_sync"),
+                }
+            )
         return result
 
     # =========================================================================
@@ -1817,7 +1999,10 @@ class MultiWikiApp:
                 if recipe.get("local_only", False):
                     continue
                 config = self._credential_manager.get_recipe_s3_config(recipe_id)
-                if not config.get("s3_enabled") and pull_result.get("added_recipes", 0) > 0:
+                if (
+                    not config.get("s3_enabled")
+                    and pull_result.get("added_recipes", 0) > 0
+                ):
                     # New recipe from S3 — enable sync
                     self._credential_manager.set_recipe_s3_enabled(recipe_id, True)
 
@@ -1832,6 +2017,7 @@ class MultiWikiApp:
         except Exception as e:
             print(f"[API] Error syncing registry: {e}")
             import traceback
+
             traceback.print_exc()
             return {"success": False, "error": str(e)}
 
@@ -1892,7 +2078,28 @@ def main():
         print("TiddlyWiki Manager started successfully!")
         print(f"Version: {__version__}")
 
-    webview.start(on_loaded, gui='qt', debug=False, ssl=False)
+    debug = os.environ.get("PYWEBVIEW_DEBUG", "").lower() in ("1", "true")
+
+    def _patch_qt_inspector_crash():
+        """Patch pywebview Qt backend to avoid KeyError on debug inspector close."""
+        try:
+            from webview.platforms import qt as qt_platform
+            _orig_close = qt_platform.BrowserView.closeEvent
+
+            def _safe_close(self, event):
+                try:
+                    _orig_close(self, event)
+                except KeyError:
+                    event.accept()
+
+            qt_platform.BrowserView.closeEvent = _safe_close
+        except Exception:
+            pass
+
+    webview.start(
+        _patch_qt_inspector_crash if debug else None,
+        gui="qt", debug=debug, ssl=False,
+    )
 
 
 if __name__ == "__main__":
